@@ -160,6 +160,15 @@ pub(crate) async fn record_upstream_key_failure(
     .await
 }
 
+pub(crate) async fn record_upstream_key_diagnostic_error(
+    db: &DbPools,
+    key_id: &str,
+    error_summary: &str,
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    repo::record_upstream_key_diagnostic_error(db, key_id, error_summary, now_ms).await
+}
+
 pub async fn ensure_dev_channels_and_pricings(
     config: &AppConfig,
     db: &DbPools,

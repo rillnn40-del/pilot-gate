@@ -10,16 +10,20 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use http_body_util::BodyExt;
-use pilot_gate::app::{AppState, build_app, run_maintenance_cycle, spawn_maintenance_worker};
+use pilot_gate::app::{
+    AppState, build_app, run_maintenance_cycle, serve_with_bounded_shutdown,
+    spawn_maintenance_worker,
+};
 use pilot_gate::features::auth::ensure_bootstrap_accounts;
 use pilot_gate::features::channels::ensure_dev_channels_and_pricings;
 use pilot_gate::shared::config::{AppConfig, CliArgs};
 use pilot_gate::shared::db::DbPools;
 use pilot_gate::shared::ssrf::{
     BoxResolveFuture, DnsResolver, build_ssrf_safe_http_client_with_resolver,
+    build_ssrf_safe_proxied_http_client_with_resolver,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -130,6 +134,7 @@ async fn build_stage1_harness(
         admin_password: Some("StrongAdminPass#2026".to_string()),
         cookie_secure: Some(false),
         allow_private_upstream: false,
+        outbound_proxy: None,
         dist_dir: None,
         ..CliArgs::default()
     };
@@ -855,5 +860,648 @@ async fn sqlite_maintenance_prunes_expired_sessions_and_logs_without_touching_wa
         .unwrap();
 
     state_zero.db.shutdown().await.unwrap();
+    state.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_proxy_routes_through_container_hostname_proxy_under_strict_ssrf() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Spawn a minimal raw TCP HTTP proxy server simulating container proxy `http://mihomo:{port}`
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = proxy_listener.accept().await {
+            let mut buf = vec![0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_head = String::from_utf8_lossy(&buf[..n]);
+            if req_head.starts_with("POST http://api.public-llm.example/v1/chat/completions ") {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            let body = json!({
+                "id": "chatcmpl-via-proxy",
+                "object": "chat.completion",
+                "created": 1_760_000_000,
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "proxied pong" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+            })
+            .to_string();
+            let raw_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(raw_resp.as_bytes()).await;
+        }
+    });
+
+    let proxy_url = format!("http://mihomo:{proxy_port}");
+    let dir = TempDir::new().unwrap();
+    let (mut state, _) = build_stage1_harness(&dir, "outbound_proxy_container", |args| {
+        args.dev = false;
+        args.master_key = Some("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string());
+        args.allow_private_upstream = false;
+        args.outbound_proxy = Some(proxy_url.clone());
+    })
+    .await;
+
+    let dns_calls = Arc::new(AtomicUsize::new(0));
+    let mut records = HashMap::new();
+    records.insert(
+        "mihomo".to_string(),
+        vec![SocketAddr::from(([127, 0, 0, 1], proxy_port))],
+    );
+    state.proxied_http_client = Some(
+        build_ssrf_safe_proxied_http_client_with_resolver(
+            false,
+            &proxy_url,
+            CountingResolver {
+                calls: Arc::clone(&dns_calls),
+                records,
+            },
+        )
+        .unwrap(),
+    );
+    let app = build_app(state.clone()).unwrap();
+
+    let (_admin_uid, admin_cookie, admin_csrf) =
+        login_console(&app, "admin@pilot.local", "StrongAdminPass#2026").await;
+
+    // 1. Admin trying to register `http://mihomo:{port}/v1` as an upstream channel MUST still be SSRF_BLOCKED!
+    let (bad_ch_st, bad_ch_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/admin/channels",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "name": "Evil Proxy Self-Target",
+            "baseUrl": format!("http://mihomo:{proxy_port}/v1"),
+            "priority": 1,
+            "weight": 100,
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(bad_ch_st, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_ch_body["error"]["code"], "SSRF_BLOCKED");
+
+    // 2. Legitimate public HTTP upstream routes through `mihomo` container proxy cleanly!
+    let (pr_st, _) = console_json(
+        &app,
+        Method::PUT,
+        "/console/api/admin/pricings/gpt-4o-mini",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "displayName": "GPT-4o Mini",
+            "inputNanoPer1m": 150_000_000,
+            "outputNanoPer1m": 600_000_000,
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(pr_st, StatusCode::OK);
+    sqlx::query(
+        "UPDATE users SET balance_nano_usd = 10000000000 WHERE email = 'admin@pilot.local'",
+    )
+    .execute(&state.db.writer)
+    .await
+    .unwrap();
+
+    let (ch_st, _) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/admin/channels",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "name": "Public Upstream Via Proxy",
+            "baseUrl": "http://api.public-llm.example/v1",
+            "priority": 1,
+            "weight": 100,
+            "enabled": true,
+            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "initialKeys": [{ "label": "k1", "secret": "sk-live-public-upstream-1234" }]
+        })),
+    )
+    .await;
+    assert_eq!(ch_st, StatusCode::CREATED);
+
+    let (vk_st, vk_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/keys",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "name": "Proxy Key",
+            "rpmLimit": 60,
+            "quotaLimitNanoUsd": null,
+            "allowedModels": [],
+            "expiresAtMs": null
+        })),
+    )
+    .await;
+    assert_eq!(vk_st, StatusCode::CREATED);
+    let raw_key = vk_body["plaintextKey"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o-mini",
+                        "messages": [{ "role": "user", "content": "hello proxy" }],
+                        "stream": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_json: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        resp_json["choices"][0]["message"]["content"],
+        "proxied pong"
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+    proxy_task.abort();
+    state.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_payload_input_cost_guard_blocks_1_nano_usd_freeloading_e2e() {
+    let dir = TempDir::new().unwrap();
+    let (state, app) = build_stage1_harness(&dir, "large_payload_guard", |_| {}).await;
+    let (demo_uid, cookie, csrf) = login_console(&app, "demo@pilot.local", "pilot-user-dev").await;
+
+    sqlx::query("UPDATE users SET balance_nano_usd = 500 WHERE id = ?")
+        .bind(&demo_uid)
+        .execute(&state.db.writer)
+        .await
+        .unwrap();
+
+    let (vk_st, vk_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/keys",
+        &cookie,
+        &csrf,
+        Some(json!({
+            "name": "Tiny Balance Key",
+            "rpmLimit": 60,
+            "quotaLimitNanoUsd": null,
+            "allowedModels": [],
+            "expiresAtMs": null
+        })),
+    )
+    .await;
+    assert_eq!(vk_st, StatusCode::CREATED);
+    let raw_key = vk_body["plaintextKey"].as_str().unwrap().to_string();
+
+    // 100 KB prompt on gpt-4o ($2.50/1M input) -> ~25,000 tokens -> ~$0.0625 input cost >> $0.001 grace
+    let huge_text = "x".repeat(100_000);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o",
+                        "messages": [{ "role": "user", "content": huge_text }],
+                        "stream": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let err_json: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err_json["error"]["code"], "insufficient_quota");
+
+    state.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_413_451_and_404() {
+    use sqlx::Row;
+
+    let backup_hits = Arc::new(AtomicUsize::new(0));
+    let backup_hits_srv = Arc::clone(&backup_hits);
+
+    let upstream_app = Router::new()
+        .route(
+            "/p1/chat/completions",
+            post(|headers: axum::http::HeaderMap, body: bytes::Bytes| async move {
+                let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let prompt = req["messages"][0]["content"].as_str().unwrap_or("");
+                let _auth = headers.get(header::AUTHORIZATION);
+                match prompt {
+                    "trigger_413" => (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(json!({
+                            "error": { "message": "context length exceeded with key sk-p1-secret-1111" }
+                        })),
+                    )
+                        .into_response(),
+                    "trigger_451" => (
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        axum::Json(json!({
+                            "error": { "message": "region restricted for content" }
+                        })),
+                    )
+                        .into_response(),
+                    "trigger_404" => (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(json!({
+                            "error": { "message": "model gpt-4o-mini not deployed on P1" }
+                        })),
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({
+                            "error": { "message": "upstream 500 crash" }
+                        })),
+                    )
+                        .into_response(),
+                }
+            }),
+        )
+        .route(
+            "/p2/chat/completions",
+            post(move || {
+                let hits = Arc::clone(&backup_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "id": "chatcmpl-p2",
+                        "object": "chat.completion",
+                        "created": 1_760_000_000,
+                        "model": "gpt-4o-mini",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "p2 fallback ok" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8 }
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let (state, app) = build_stage1_harness(&dir, "three_tier_4xx", |args| {
+        args.allow_private_upstream = true;
+    })
+    .await;
+    let (_, admin_cookie, admin_csrf) =
+        login_console(&app, "admin@pilot.local", "StrongAdminPass#2026").await;
+    let (_, demo_cookie, demo_csrf) =
+        login_console(&app, "demo@pilot.local", "pilot-user-dev").await;
+
+    sqlx::query("DELETE FROM channels")
+        .execute(&state.db.writer)
+        .await
+        .unwrap();
+
+    let (st1, ch1_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/admin/channels",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "name": "P1 Primary",
+            "baseUrl": format!("http://127.0.0.1:{port}/p1"),
+            "priority": 1,
+            "weight": 100,
+            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "initialKeys": [{ "label": "k1", "secret": "sk-p1-secret-1111" }]
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED);
+    let p1_key_id = ch1_body["channel"]["keys"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st2, _) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/admin/channels",
+        &admin_cookie,
+        &admin_csrf,
+        Some(json!({
+            "name": "P2 Backup",
+            "baseUrl": format!("http://127.0.0.1:{port}/p2"),
+            "priority": 2,
+            "weight": 100,
+            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "initialKeys": [{ "label": "k2", "secret": "sk-p2-secret-2222" }]
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED);
+
+    let (vk_st, vk_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/keys",
+        &demo_cookie,
+        &demo_csrf,
+        Some(json!({
+            "name": "4xx Test Key",
+            "rpmLimit": 600,
+            "quotaLimitNanoUsd": null,
+            "allowedModels": [],
+            "expiresAtMs": null
+        })),
+    )
+    .await;
+    assert_eq!(vk_st, StatusCode::CREATED);
+    let raw_key = vk_body["plaintextKey"].as_str().unwrap().to_string();
+
+    // 1. 413 Payload Too Large -> direct 413, zero backup calls, P1 key NOT cooled down & secret redacted!
+    let r413 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o-mini",
+                        "messages": [{ "role": "user", "content": "trigger_413" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let j413: Value =
+        serde_json::from_slice(&r413.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j413["error"]["code"], "request_too_large");
+    assert!(
+        !j413["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sk-p1-secret-1111")
+    );
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
+
+    // 2. 451 Legal Reasons -> direct 451, zero backup calls, P1 key NOT cooled down!
+    let r451 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o-mini",
+                        "messages": [{ "role": "user", "content": "trigger_451" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r451.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
+
+    let key_after_client_errs = sqlx::query(
+        "SELECT cooldown_until_ms, consecutive_failures FROM channel_keys WHERE id = ?",
+    )
+    .bind(&p1_key_id)
+    .fetch_one(&state.db.reader)
+    .await
+    .unwrap();
+    assert!(
+        key_after_client_errs
+            .get::<Option<i64>, _>("cooldown_until_ms")
+            .is_none()
+    );
+    assert_eq!(
+        key_after_client_errs.get::<i64, _>("consecutive_failures"),
+        0
+    );
+
+    // 3. 404 Not Found -> fails over to P2 backup (200 OK), records last_error diagnostic on P1 key,
+    //    but NEVER cools down or increments consecutive_failures!
+    let r404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o-mini",
+                        "messages": [{ "role": "user", "content": "trigger_404" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r404.status(), StatusCode::OK);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+
+    let key_after_404 = sqlx::query(
+        "SELECT cooldown_until_ms, consecutive_failures, last_error FROM channel_keys WHERE id = ?",
+    )
+    .bind(&p1_key_id)
+    .fetch_one(&state.db.reader)
+    .await
+    .unwrap();
+    assert!(
+        key_after_404
+            .get::<Option<i64>, _>("cooldown_until_ms")
+            .is_none(),
+        "404 must NEVER put healthy key into cooldown"
+    );
+    assert_eq!(key_after_404.get::<i64, _>("consecutive_failures"), 0);
+    assert!(
+        key_after_404
+            .get::<Option<String>, _>("last_error")
+            .as_deref()
+            .unwrap_or("")
+            .contains("404")
+    );
+
+    // 4. 500 Server Error -> fails over to P2 backup AND puts P1 key into cooldown!
+    let r500 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o-mini",
+                        "messages": [{ "role": "user", "content": "trigger_500" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r500.status(), StatusCode::OK);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
+
+    let key_after_500 = sqlx::query(
+        "SELECT cooldown_until_ms, consecutive_failures FROM channel_keys WHERE id = ?",
+    )
+    .bind(&p1_key_id)
+    .fetch_one(&state.db.reader)
+    .await
+    .unwrap();
+    assert!(
+        key_after_500
+            .get::<Option<i64>, _>("cooldown_until_ms")
+            .is_some()
+    );
+    assert_eq!(key_after_500.get::<i64, _>("consecutive_failures"), 1);
+
+    srv.abort();
+    state.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn graceful_shutdown_bounded_drain_settles_truncated_streams_before_closing_db() {
+    use futures_util::StreamExt;
+
+    let dir = TempDir::new().unwrap();
+    let (state, app) = build_stage1_harness(&dir, "graceful_shutdown_drain", |_| {}).await;
+    let (_, demo_cookie, demo_csrf) =
+        login_console(&app, "demo@pilot.local", "pilot-user-dev").await;
+
+    sqlx::query("UPDATE channels SET base_url = 'mock://slow-stream?chunk_delay_ms=100&chunks=50'")
+        .execute(&state.db.writer)
+        .await
+        .unwrap();
+
+    let (vk_st, vk_body) = console_json(
+        &app,
+        Method::POST,
+        "/console/api/keys",
+        &demo_cookie,
+        &demo_csrf,
+        Some(json!({
+            "name": "Shutdown Stream Key",
+            "rpmLimit": 60,
+            "quotaLimitNanoUsd": null,
+            "allowedModels": [],
+            "expiresAtMs": null
+        })),
+    )
+    .await;
+    assert_eq!(vk_st, StatusCode::CREATED);
+    let raw_key = vk_body["plaintextKey"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let state_srv = state.clone();
+    let app_srv = app.clone();
+    let serve_handle = tokio::spawn(async move {
+        serve_with_bounded_shutdown(
+            listener,
+            app_srv,
+            state_srv.clone(),
+            async move {
+                let _ = sig_rx.await;
+                state_srv.initiate_shutdown();
+            },
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+        )
+        .await
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .json(&json!({
+            "model": "gpt-4o-mini",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "slow stream interrupted by shutdown" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut byte_stream = resp.bytes_stream();
+    let first = byte_stream.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+
+    // Trigger shutdown while client holds stream open without dropping!
+    // Server must cut off connection after ~120ms drain limit AND wait for Drop settlement!
+    let _ = sig_tx.send(());
+    tokio::time::timeout(Duration::from_millis(1500), serve_handle)
+        .await
+        .expect("serve_with_bounded_shutdown must enforce drain timeout and not hang")
+        .unwrap()
+        .unwrap();
+
+    // Immediately upon serve_with_bounded_shutdown returning (with zero extra sleep!),
+    // CLIENT_DISCONNECTED settlement MUST already be persisted in SQLite!
+    let err_code: Option<String> =
+        sqlx::query_scalar("SELECT error_code FROM usage_logs ORDER BY created_at_ms DESC LIMIT 1")
+            .fetch_one(&state.db.reader)
+            .await
+            .unwrap();
+    assert_eq!(err_code.as_deref(), Some("CLIENT_DISCONNECTED"));
+
+    drop(byte_stream);
     state.db.shutdown().await.unwrap();
 }

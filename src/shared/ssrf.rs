@@ -303,7 +303,7 @@ pub fn validate_upstream_url(
     }
 }
 
-fn validate_domain_host(raw_domain: &str, allow_private: bool) -> Result<(), SsrfError> {
+pub(crate) fn validate_domain_host(raw_domain: &str, allow_private: bool) -> Result<(), SsrfError> {
     let domain = raw_domain.trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty() {
         return Err(SsrfError::MissingHost);
@@ -435,6 +435,7 @@ pub async fn resolve_and_validate_upstream_url(
 #[derive(Clone, Debug)]
 pub struct SsrfSafeDnsResolver<R = TokioDnsResolver> {
     allow_private: bool,
+    allowed_proxy_host: Option<String>,
     inner: Arc<R>,
 }
 
@@ -442,6 +443,7 @@ impl SsrfSafeDnsResolver<TokioDnsResolver> {
     pub fn new(allow_private: bool) -> Self {
         Self {
             allow_private,
+            allowed_proxy_host: None,
             inner: Arc::new(TokioDnsResolver),
         }
     }
@@ -451,8 +453,21 @@ impl<R> SsrfSafeDnsResolver<R> {
     pub fn with_resolver(allow_private: bool, resolver: R) -> Self {
         Self {
             allow_private,
+            allowed_proxy_host: None,
             inner: Arc::new(resolver),
         }
+    }
+
+    pub fn with_allowed_proxy_host(mut self, proxy_host: impl Into<String>) -> Self {
+        let normalized = proxy_host
+            .into()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            self.allowed_proxy_host = Some(normalized);
+        }
+        self
     }
 }
 
@@ -463,12 +478,17 @@ where
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         let allow_private = self.allow_private;
+        let allowed_proxy_host = self.allowed_proxy_host.clone();
         let inner = Arc::clone(&self.inner);
 
         Box::pin(async move {
-            validate_domain_host(&host, allow_private)?;
+            let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let effective_allow_private = allow_private
+                || allowed_proxy_host
+                    .as_deref()
+                    .is_some_and(|ph| ph == clean_host);
+            validate_domain_host(&host, effective_allow_private)?;
 
-            let clean_host = host.trim_end_matches('.').to_ascii_lowercase();
             let addrs = inner.resolve(&clean_host, 0).await.map_err(|reason| {
                 SsrfError::DnsResolutionFailed {
                     host: clean_host.clone(),
@@ -484,7 +504,7 @@ where
             }
 
             for addr in &addrs {
-                validate_ip_addr(addr.ip(), allow_private)?;
+                validate_ip_addr(addr.ip(), effective_allow_private)?;
             }
 
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -535,6 +555,42 @@ where
             allow_private,
             resolver,
         )))
+        .build()
+}
+
+pub fn build_ssrf_safe_proxied_http_client(
+    allow_private: bool,
+    proxy_url: &str,
+) -> Result<reqwest::Client, reqwest::Error> {
+    build_ssrf_safe_proxied_http_client_with_resolver(allow_private, proxy_url, TokioDnsResolver)
+}
+
+pub fn build_ssrf_safe_proxied_http_client_with_resolver<R>(
+    allow_private: bool,
+    proxy_url: &str,
+    resolver: R,
+) -> Result<reqwest::Client, reqwest::Error>
+where
+    R: DnsResolver + 'static,
+{
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut dns_resolver = SsrfSafeDnsResolver::with_resolver(allow_private, resolver);
+    if let Ok(parsed) = Url::parse(proxy_url)
+        && let Some(Host::Domain(domain)) = parsed.host()
+    {
+        dns_resolver = dns_resolver.with_allowed_proxy_host(domain);
+    }
+
+    let proxy = reqwest::Proxy::all(proxy_url)?;
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .proxy(proxy)
+        .dns_resolver(Arc::new(dns_resolver))
         .build()
 }
 
@@ -914,5 +970,53 @@ mod tests {
             found_ssrf,
             SsrfError::BlockedPrivateOrLoopbackIp(ip) if *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
         ));
+    }
+
+    #[tokio::test]
+    async fn proxied_dns_resolver_allows_configured_container_proxy_host_while_blocking_private_upstreams_and_imds()
+     {
+        let resolver = StaticResolver::new()
+            .with_ips("mihomo", &["172.18.0.2"], 7890)
+            .with_ips("ollama", &["172.18.0.3"], 11434)
+            .with_ips("rebind.attacker.example", &["127.0.0.1"], 443)
+            .with_ips("mihomo-imds", &["169.254.169.254"], 7890);
+
+        let dns =
+            SsrfSafeDnsResolver::with_resolver(false, resolver).with_allowed_proxy_host("MIHOMO.");
+
+        // 1. Explicitly configured container proxy host resolves cleanly even with allow_private=false
+        let mihomo_addrs: Vec<SocketAddr> = dns
+            .resolve("mihomo".parse().unwrap())
+            .await
+            .expect("configured container proxy host must be allowed")
+            .collect();
+        assert_eq!(mihomo_addrs.len(), 1);
+        assert_eq!(
+            mihomo_addrs[0].ip(),
+            "172.18.0.2".parse::<IpAddr>().unwrap()
+        );
+
+        // 2. Unapproved container/private hostnames and DNS rebinding remain strictly blocked!
+        assert!(dns.resolve("ollama".parse().unwrap()).await.is_err());
+        assert!(
+            dns.resolve("rebind.attacker.example".parse().unwrap())
+                .await
+                .is_err()
+        );
+
+        // 3. Even if proxy host itself resolves to cloud metadata IMDS, permanent block holds!
+        let imds_resolver = StaticResolver::new().with_ips("mihomo-imds", &["169.254.169.254"], 80);
+        let imds_dns = SsrfSafeDnsResolver::with_resolver(false, imds_resolver)
+            .with_allowed_proxy_host("mihomo-imds");
+        assert!(
+            imds_dns
+                .resolve("mihomo-imds".parse().unwrap())
+                .await
+                .is_err(),
+            "IMDS IP must stay permanently blocked even for proxy host"
+        );
+
+        // 4. Synchronous upstream channel base_url validation still rejects container proxy hostname
+        assert!(validate_upstream_url("http://mihomo:7890/v1", false, false).is_err());
     }
 }

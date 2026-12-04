@@ -16,6 +16,7 @@ pub(super) struct ParsedChatRequest {
     pub logical_model: String,
     pub is_stream: bool,
     pub prompt_bytes: usize,
+    pub preflight_input_bytes: usize,
     pub raw_body: Map<String, Value>,
 }
 
@@ -23,6 +24,7 @@ pub(super) struct ParsedChatRequest {
 pub(super) struct ParsedEmbeddingsRequest {
     pub logical_model: String,
     pub prompt_bytes: usize,
+    pub preflight_input_bytes: usize,
     pub raw_body: Map<String, Value>,
 }
 
@@ -325,6 +327,48 @@ pub(super) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, OpenAiEr
     Ok(token)
 }
 
+pub(super) fn measure_json_payload_text_bytes(val: &Value) -> usize {
+    let mut total = 0_usize;
+    let mut stack = Vec::with_capacity(16);
+    stack.push(val);
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(s) => {
+                total = total.saturating_add(s.len());
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k != "model" && k != "role" && k != "type" {
+                        total = total.saturating_add(k.len());
+                    }
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+pub(super) fn measure_json_map_text_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = 0_usize;
+    for (k, v) in map {
+        if k == "model" {
+            continue;
+        }
+        if k != "role" && k != "type" {
+            total = total.saturating_add(k.len());
+        }
+        total = total.saturating_add(measure_json_payload_text_bytes(v));
+    }
+    total
+}
+
 pub(super) fn extract_prompt_text_bytes(messages: &[Value]) -> usize {
     let mut text_bytes = 0_usize;
     for msg in messages {
@@ -417,11 +461,15 @@ pub(super) fn parse_chat_completions_request(
     };
 
     let prompt_bytes = extract_prompt_text_bytes(messages);
+    let preflight_input_bytes = prompt_bytes
+        .max(measure_json_map_text_bytes(&raw_body))
+        .max(bytes.len() / 2);
 
     Ok(ParsedChatRequest {
         logical_model,
         is_stream,
         prompt_bytes,
+        preflight_input_bytes,
         raw_body,
     })
 }
@@ -499,10 +547,14 @@ pub(super) fn parse_embeddings_request(
     };
 
     let prompt_bytes = extract_embeddings_input_bytes(input_val)?;
+    let preflight_input_bytes = prompt_bytes
+        .max(measure_json_map_text_bytes(&raw_body))
+        .max(bytes.len() / 2);
 
     Ok(ParsedEmbeddingsRequest {
         logical_model,
         prompt_bytes,
+        preflight_input_bytes,
         raw_body,
     })
 }
@@ -862,6 +914,34 @@ mod tests {
         assert_eq!(
             parsed.completion_bytes,
             "get_weather".len() + "{\"city\":\"Tokyo\"}".len()
+        );
+    }
+
+    #[test]
+    fn measure_json_payload_text_bytes_counts_deep_nested_strings_without_recursion() {
+        let nested = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "alpha" },
+                        { "type": "tool_result", "output": { "nested": ["bravo", "charlie"] } }
+                    ]
+                }
+            ],
+            "tools": [
+                { "name": "lookup", "description": "delta_tool_description_payload" }
+            ]
+        });
+        let bytes_counted = measure_json_payload_text_bytes(&nested);
+        assert!(
+            bytes_counted
+                >= "alpha".len()
+                    + "bravo".len()
+                    + "charlie".len()
+                    + "delta_tool_description_payload".len(),
+            "expected deep string bytes counted, got {bytes_counted}"
         );
     }
 }

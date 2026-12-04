@@ -27,13 +27,20 @@ pub(super) enum UpstreamStreamError {
 pub(super) type BoxByteStream =
     Pin<Box<dyn Stream<Item = Result<Bytes, UpstreamStreamError>> + Send>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpstreamFailureKind {
+    ClientRequestError,
+    UpstreamNotFound,
+    ProviderFailure,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct UpstreamAttemptError {
+    pub kind: UpstreamFailureKind,
     pub status_code: Option<u16>,
     pub retry_after_secs: Option<u64>,
     pub admin_summary: String,
     pub client_message: String,
-    pub is_client_bad_request: bool,
 }
 
 impl UpstreamAttemptError {
@@ -43,45 +50,55 @@ impl UpstreamAttemptError {
         admin_summary: String,
     ) -> Self {
         Self {
+            kind: UpstreamFailureKind::ProviderFailure,
             status_code,
             retry_after_secs,
             admin_summary,
             client_message: "All upstream providers failed to serve the request".to_string(),
-            is_client_bad_request: false,
         }
     }
 
     pub fn security_blocked(admin_summary: String) -> Self {
         Self {
+            kind: UpstreamFailureKind::ProviderFailure,
             status_code: None,
             retry_after_secs: None,
             admin_summary,
             client_message: "Upstream target is blocked by gateway security policy".to_string(),
-            is_client_bad_request: false,
         }
     }
 
     pub fn timeout(admin_summary: String) -> Self {
         Self {
+            kind: UpstreamFailureKind::ProviderFailure,
             status_code: None,
             retry_after_secs: None,
             admin_summary,
             client_message: "Upstream request timed out".to_string(),
-            is_client_bad_request: false,
         }
     }
 
-    pub fn client_bad_request(
+    pub fn client_request_error(
         status_code: u16,
         retry_after_secs: Option<u64>,
         admin_summary: String,
     ) -> Self {
         Self {
+            kind: UpstreamFailureKind::ClientRequestError,
             status_code: Some(status_code),
             retry_after_secs,
+            client_message: admin_summary.clone(),
             admin_summary,
-            client_message: "Upstream rejected the request parameters".to_string(),
-            is_client_bad_request: true,
+        }
+    }
+
+    pub fn upstream_not_found(retry_after_secs: Option<u64>, admin_summary: String) -> Self {
+        Self {
+            kind: UpstreamFailureKind::UpstreamNotFound,
+            status_code: Some(404),
+            retry_after_secs,
+            client_message: admin_summary.clone(),
+            admin_summary,
         }
     }
 }

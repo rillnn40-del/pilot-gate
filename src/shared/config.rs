@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use clap::Parser;
 use sha2::{Digest, Sha256};
+use url::{Host, Url};
 
 const DEV_MASTER_KEY: [u8; 32] = *b"pilot-gate-local-dev-master-key!";
 const DEV_ADMIN_EMAIL: &str = "admin@pilot.local";
@@ -48,6 +49,7 @@ pub enum ConfigError {
     InvalidAdminEmail(String),
     WeakAdminPassword(&'static str),
     InvalidTrustedProxy(String),
+    InvalidOutboundProxy(String),
     InvalidMaxUserInflight(usize),
     InvalidInflightReserveNanoUsd(i64),
     InvalidLogRetentionDays(u32),
@@ -91,6 +93,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid PILOT_TRUSTED_PROXIES entry '{entry}': expected IPv4/IPv6 address or CIDR"
             ),
+            Self::InvalidOutboundProxy(reason) => {
+                write!(f, "invalid PILOT_OUTBOUND_PROXY: {reason}")
+            }
             Self::InvalidMaxUserInflight(val) => write!(
                 f,
                 "PILOT_MAX_USER_INFLIGHT ({val}) must be between 1 and 1024"
@@ -261,6 +266,9 @@ pub struct CliArgs {
     #[arg(long, env = "PILOT_ALLOW_PRIVATE_UPSTREAM", default_value_t = false)]
     pub allow_private_upstream: bool,
 
+    #[arg(long, env = "PILOT_OUTBOUND_PROXY", hide_env_values = true)]
+    pub outbound_proxy: Option<String>,
+
     #[arg(long, env = "PILOT_DIST_DIR")]
     pub dist_dir: Option<PathBuf>,
 
@@ -294,6 +302,7 @@ impl Default for CliArgs {
             admin_password: None,
             cookie_secure: None,
             allow_private_upstream: false,
+            outbound_proxy: None,
             dist_dir: None,
             trusted_proxies: None,
             max_user_inflight: 16,
@@ -314,6 +323,7 @@ pub struct AppConfig {
     pub admin_password: Option<String>,
     pub cookie_secure: bool,
     pub allow_private_upstream: bool,
+    pub outbound_proxy: Option<String>,
     pub dist_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<IpCidr>,
     pub max_user_inflight: usize,
@@ -336,6 +346,13 @@ impl fmt::Debug for AppConfig {
             )
             .field("cookie_secure", &self.cookie_secure)
             .field("allow_private_upstream", &self.allow_private_upstream)
+            .field(
+                "outbound_proxy",
+                &self
+                    .outbound_proxy
+                    .as_deref()
+                    .map(redact_proxy_url_for_debug),
+            )
             .field("dist_dir", &self.dist_dir)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("max_user_inflight", &self.max_user_inflight)
@@ -365,6 +382,7 @@ impl AppConfig {
         let admin_path = normalize_admin_path(&args.admin_path)?;
         let master_key = parse_master_key(args.master_key.as_deref(), args.dev)?;
         let trusted_proxies = parse_trusted_proxies(args.trusted_proxies.as_deref())?;
+        let outbound_proxy = parse_outbound_proxy(args.outbound_proxy.as_deref())?;
         if !(1..=1_024).contains(&args.max_user_inflight) {
             return Err(ConfigError::InvalidMaxUserInflight(args.max_user_inflight));
         }
@@ -405,6 +423,7 @@ impl AppConfig {
             admin_password,
             cookie_secure,
             allow_private_upstream: args.allow_private_upstream,
+            outbound_proxy,
             dist_dir: args.dist_dir,
             trusted_proxies,
             max_user_inflight: args.max_user_inflight,
@@ -435,6 +454,80 @@ impl AppConfig {
             }
         }
     }
+}
+
+fn redact_proxy_url_for_debug(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return "[REDACTED_PROXY_URL]".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("REDACTED");
+        let _ = parsed.set_password(None);
+    }
+    parsed.as_str().trim_end_matches('/').to_string()
+}
+
+fn parse_outbound_proxy(raw: Option<&str>) -> Result<Option<String>, ConfigError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ConfigError::InvalidOutboundProxy(
+            "proxy URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| ConfigError::InvalidOutboundProxy(format!("malformed proxy URL ({err})")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(ConfigError::InvalidOutboundProxy(format!(
+            "unsupported proxy scheme '{}' (allowed: http, https, socks5, socks5h)",
+            parsed.scheme()
+        )));
+    }
+
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::InvalidOutboundProxy(
+            "query parameters and fragments are not allowed in proxy URL".to_string(),
+        ));
+    }
+
+    match parsed.host() {
+        None => {
+            return Err(ConfigError::InvalidOutboundProxy(
+                "proxy URL must include a valid non-empty host".to_string(),
+            ));
+        }
+        Some(Host::Ipv4(v4)) => {
+            crate::shared::ssrf::validate_ip_addr(IpAddr::V4(v4), true).map_err(|_| {
+                ConfigError::InvalidOutboundProxy(
+                    "proxy IP address is permanently blocked (metadata, unspecified, broadcast, or multicast)".to_string(),
+                )
+            })?;
+        }
+        Some(Host::Ipv6(v6)) => {
+            crate::shared::ssrf::validate_ip_addr(IpAddr::V6(v6), true).map_err(|_| {
+                ConfigError::InvalidOutboundProxy(
+                    "proxy IP address is permanently blocked (metadata, unspecified, broadcast, or multicast)".to_string(),
+                )
+            })?;
+        }
+        Some(Host::Domain(domain)) => {
+            if domain.trim_matches('.').is_empty() {
+                return Err(ConfigError::InvalidOutboundProxy(
+                    "proxy URL must include a valid non-empty host".to_string(),
+                ));
+            }
+            crate::shared::ssrf::validate_domain_host(domain, true).map_err(|_| {
+                ConfigError::InvalidOutboundProxy(
+                    "proxy hostname is permanently blocked".to_string(),
+                )
+            })?;
+        }
+    }
+
+    Ok(Some(parsed.as_str().trim_end_matches('/').to_string()))
 }
 
 fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<IpCidr>, ConfigError> {
@@ -610,6 +703,7 @@ mod tests {
             admin_password: Some("StrongProdPass#2026".to_string()),
             cookie_secure: None,
             allow_private_upstream: false,
+            outbound_proxy: None,
             dist_dir: None,
             trusted_proxies: None,
             max_user_inflight: 16,
@@ -840,5 +934,56 @@ mod tests {
             AppConfig::from_cli_args(bad_ret).unwrap_err(),
             ConfigError::InvalidLogRetentionDays(3651)
         );
+    }
+
+    #[test]
+    fn outbound_proxy_validates_schemes_hosts_and_redacts_credentials_in_errors_and_debug() {
+        let mut blank_args = prod_base_args();
+        blank_args.outbound_proxy = Some("   ".to_string());
+        assert_eq!(
+            AppConfig::from_cli_args(blank_args).unwrap().outbound_proxy,
+            None
+        );
+
+        for valid_proxy in [
+            "http://127.0.0.1:7890",
+            "https://proxy.corp.example:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:SuperSecretProxyPass123@mihomo:7890",
+        ] {
+            let mut args = prod_base_args();
+            args.outbound_proxy = Some(valid_proxy.to_string());
+            let cfg = AppConfig::from_cli_args(args)
+                .unwrap_or_else(|e| panic!("expected '{valid_proxy}' valid, got {e}"));
+            assert!(cfg.outbound_proxy.is_some());
+            let dbg = format!("{cfg:?}");
+            assert!(
+                !dbg.contains("SuperSecretProxyPass123"),
+                "Debug output leaked proxy password: {dbg}"
+            );
+        }
+
+        for bad_proxy in [
+            "ftp://user:SuperSecretProxyPass123@127.0.0.1:21",
+            "mock://user:SuperSecretProxyPass123@proxy",
+            "://user:SuperSecretProxyPass123@127.0.0.1:7890",
+            "http://",
+            "socks5h://mihomo:7890?leak=SuperSecretProxyPass123",
+            "http://169.254.169.254:80",
+        ] {
+            let mut args = prod_base_args();
+            args.outbound_proxy = Some(bad_proxy.to_string());
+            let err = AppConfig::from_cli_args(args)
+                .expect_err(&format!("expected '{bad_proxy}' to fail validation"));
+            assert!(
+                matches!(err, ConfigError::InvalidOutboundProxy(_)),
+                "expected InvalidOutboundProxy for '{bad_proxy}', got {err:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("SuperSecretProxyPass123"),
+                "error display leaked proxy secret for '{bad_proxy}': {rendered}"
+            );
+        }
     }
 }

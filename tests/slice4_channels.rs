@@ -43,6 +43,7 @@ async fn spawn_app(dir: &TempDir, dev: bool, allow_private_upstream: bool) -> Te
         admin_password: Some("StrongProdPass#2026".to_string()),
         cookie_secure: Some(false),
         allow_private_upstream,
+        outbound_proxy: None,
         dist_dir: None,
         ..CliArgs::default()
     };

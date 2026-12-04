@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-pub(crate) use domain::{QuotaRejection, check_two_tier_quota, is_model_allowed};
+pub(crate) use domain::{check_two_tier_quota, is_model_allowed};
 pub(crate) use repo::{AuthenticatedVirtualKey, KeyAuthError};
 
 /// Narrow read-only query for `/api/bootstrap`: counts active (enabled and non-expired)

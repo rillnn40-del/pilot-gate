@@ -1,6 +1,9 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
-use pilot_gate::app::{AppState, build_app_with_spa, spawn_maintenance_worker};
+use pilot_gate::app::{
+    AppState, build_app_with_spa, serve_with_bounded_shutdown, spawn_maintenance_worker,
+};
 use pilot_gate::features::auth::ensure_bootstrap_accounts;
 use pilot_gate::features::channels::ensure_dev_channels_and_pricings;
 use pilot_gate::shared::config::AppConfig;
@@ -94,14 +97,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let maintenance_handle = spawn_maintenance_worker(state.clone());
 
-    let serve_res = axum::serve(
+    let serve_res = serve_with_bounded_shutdown(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app,
+        state.clone(),
+        wait_for_shutdown_signal(state.clone()),
+        Duration::from_secs(10),
+        Duration::from_secs(3),
     )
-    .with_graceful_shutdown(wait_for_shutdown_signal(state.clone()))
     .await;
 
-    state.initiate_shutdown();
     let _ = maintenance_handle.await;
 
     if let Err(err) = state.db.shutdown().await {

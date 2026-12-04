@@ -1,10 +1,11 @@
 //! Pre-TTFT candidate failover dispatcher, SSRF-validated outbound HTTP client, and Drop-settling stream.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Map, Value};
@@ -15,8 +16,8 @@ use super::domain::{
     build_upstream_payload, redact_upstream_error_with_secret,
 };
 use super::mock_upstream::{
-    BoxByteStream, MockEndpoint, UpstreamAttemptError, UpstreamAttemptSuccess, UpstreamStreamError,
-    execute_mock_candidate,
+    BoxByteStream, MockEndpoint, UpstreamAttemptError, UpstreamAttemptSuccess, UpstreamFailureKind,
+    UpstreamStreamError, execute_mock_candidate,
 };
 use super::settlement::{SettlementInput, settle_completed_request};
 use crate::app::AppState;
@@ -201,7 +202,7 @@ async fn execute_single_candidate(
     let started = Instant::now();
 
     let send_fut = state
-        .http_client
+        .outbound_http_client(true)
         .post(&endpoint_url)
         .header(
             header::AUTHORIZATION,
@@ -256,18 +257,28 @@ async fn execute_single_candidate(
         let retry_after_secs = parse_retry_after_header(resp.headers());
         let admin_summary =
             read_bounded_error_summary(resp, code, Some(candidate.api_key.expose_secret())).await;
-        if matches!(code, 400 | 422) {
-            return Err(UpstreamAttemptError::client_bad_request(
-                code,
-                retry_after_secs,
-                admin_summary,
-            ));
+        match code {
+            400 | 405 | 409 | 413 | 415 | 422 | 451 => {
+                return Err(UpstreamAttemptError::client_request_error(
+                    code,
+                    retry_after_secs,
+                    admin_summary,
+                ));
+            }
+            404 => {
+                return Err(UpstreamAttemptError::upstream_not_found(
+                    retry_after_secs,
+                    admin_summary,
+                ));
+            }
+            _ => {
+                return Err(UpstreamAttemptError::provider_failure(
+                    Some(code),
+                    retry_after_secs,
+                    admin_summary,
+                ));
+            }
         }
-        return Err(UpstreamAttemptError::provider_failure(
-            Some(code),
-            retry_after_secs,
-            admin_summary,
-        ));
     }
 
     let remaining_ttft = timeout_dur
@@ -389,32 +400,63 @@ pub(super) async fn dispatch_with_failover(
                     success,
                 });
             }
-            Err(attempt_err) => {
-                if attempt_err.is_client_bad_request {
-                    return Err((
-                        OpenAiError::bad_request(attempt_err.client_message),
-                        failover_so_far,
-                    ));
+            Err(attempt_err) => match attempt_err.kind {
+                UpstreamFailureKind::ClientRequestError => {
+                    let code_u16 = attempt_err.status_code.unwrap_or(400);
+                    let err = if code_u16 == 413 {
+                        OpenAiError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "invalid_request_error",
+                            "request_too_large",
+                            attempt_err.client_message,
+                        )
+                    } else {
+                        OpenAiError::new(
+                            StatusCode::from_u16(code_u16).unwrap_or(StatusCode::BAD_REQUEST),
+                            "invalid_request_error",
+                            "invalid_request_error",
+                            attempt_err.client_message,
+                        )
+                    };
+                    return Err((err, failover_so_far));
                 }
-
-                last_client_message = attempt_err.client_message;
-                if let Err(record_err) = channels::record_upstream_key_failure(
-                    &state.db,
-                    &candidate.channel_key_id,
-                    attempt_err.status_code,
-                    attempt_err.retry_after_secs,
-                    &attempt_err.admin_summary,
-                    now_ms(),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        channel_key_id = %candidate.channel_key_id,
-                        error = %record_err.message,
-                        "failed to record upstream key cooldown"
-                    );
+                UpstreamFailureKind::UpstreamNotFound => {
+                    last_client_message = attempt_err.client_message;
+                    if let Err(record_err) = channels::record_upstream_key_diagnostic_error(
+                        &state.db,
+                        &candidate.channel_key_id,
+                        &attempt_err.admin_summary,
+                        now_ms(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            channel_key_id = %candidate.channel_key_id,
+                            error = %record_err.message,
+                            "failed to record upstream key 404 diagnostic"
+                        );
+                    }
                 }
-            }
+                UpstreamFailureKind::ProviderFailure => {
+                    last_client_message = attempt_err.client_message;
+                    if let Err(record_err) = channels::record_upstream_key_failure(
+                        &state.db,
+                        &candidate.channel_key_id,
+                        attempt_err.status_code,
+                        attempt_err.retry_after_secs,
+                        &attempt_err.admin_summary,
+                        now_ms(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            channel_key_id = %candidate.channel_key_id,
+                            error = %record_err.message,
+                            "failed to record upstream key cooldown"
+                        );
+                    }
+                }
+            },
         }
     }
 
@@ -439,6 +481,7 @@ pub(super) struct SettlingByteStream {
     inflight_permit: Option<InFlightPermit>,
     first_chunk: Option<Bytes>,
     upstream: Option<BoxByteStream>,
+    force_close: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     accumulator: SseUsageAccumulator,
     settlement_handle: Option<JoinHandle<()>>,
     settled: bool,
@@ -452,12 +495,14 @@ impl SettlingByteStream {
         first_chunk: Bytes,
         rest: BoxByteStream,
     ) -> Self {
+        let force_close = state.subscribe_force_close_streams();
         Self {
             state,
             ctx: Some(ctx),
             inflight_permit: Some(inflight_permit),
             first_chunk: (!first_chunk.is_empty()).then_some(first_chunk),
             upstream: Some(rest),
+            force_close: Some(force_close),
             accumulator: SseUsageAccumulator::new(),
             settlement_handle: None,
             settled: false,
@@ -470,6 +515,7 @@ impl SettlingByteStream {
         }
         self.settled = true;
         self.upstream = None;
+        self.force_close = None;
         let _ = self.accumulator.finish();
         let permit = self.inflight_permit.take();
 
@@ -501,7 +547,9 @@ impl SettlingByteStream {
             drop(permit);
             return None;
         };
+        let settlement_guard = state.track_settlement();
         Some(rt.spawn(async move {
+            let _settlement_guard = settlement_guard;
             let res = settle_completed_request(&state, input).await;
             drop(permit);
             if let Err(err) = res {
@@ -535,6 +583,15 @@ impl Stream for SettlingByteStream {
             if let Some(first) = this.first_chunk.take() {
                 let _ = this.accumulator.feed_bytes(&first);
                 return Poll::Ready(Some(Ok(first)));
+            }
+
+            if let Some(fc) = this.force_close.as_mut()
+                && fc.as_mut().poll(cx).is_ready()
+            {
+                this.force_close = None;
+                this.settlement_handle =
+                    this.spawn_settlement_once(Some("CLIENT_DISCONNECTED".to_string()));
+                continue;
             }
 
             let Some(upstream) = this.upstream.as_mut() else {

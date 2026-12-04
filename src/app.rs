@@ -1,5 +1,6 @@
+use std::future::IntoFuture as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::{OriginalUri, State};
@@ -26,37 +27,139 @@ use crate::shared::error::{
     OpenAiError, extract_request_id, generate_request_id, now_ms, scope_request_id,
 };
 
+#[derive(Debug, Default)]
+struct SettlementTrackerInner {
+    active: AtomicUsize,
+    idle_notify: tokio::sync::Notify,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettlementTracker {
+    inner: Arc<SettlementTrackerInner>,
+}
+
+#[derive(Debug)]
+pub struct SettlementTaskGuard {
+    inner: Arc<SettlementTrackerInner>,
+}
+
+impl Drop for SettlementTaskGuard {
+    fn drop(&mut self) {
+        if self.inner.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.idle_notify.notify_waiters();
+        }
+    }
+}
+
+impl SettlementTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn track(&self) -> SettlementTaskGuard {
+        self.inner.active.fetch_add(1, Ordering::AcqRel);
+        SettlementTaskGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner.active.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_idle(&self, timeout: Duration) -> bool {
+        let wait_fut = async {
+            loop {
+                let notified = self.inner.idle_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.active.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait_fut).await.is_ok()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: DbPools,
     pub http_client: reqwest::Client,
+    pub proxied_http_client: Option<reqwest::Client>,
     pub auth_limiter: crate::features::auth::AuthRateLimiter,
     pub rate_limiter: crate::features::keys::KeyRateLimiter,
     pub inflight_limiter: crate::features::keys::UserInFlightLimiter,
     pub router_state: crate::features::channels::ChannelRouterState,
     pub live_hub: crate::features::observability::LiveTrafficHub,
+    pub settlement_tracker: SettlementTracker,
     pub shutting_down: Arc<AtomicBool>,
     pub shutdown_tx: broadcast::Sender<()>,
+    force_close_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, db: DbPools) -> Result<Self, reqwest::Error> {
         let (shutdown_tx, _) = broadcast::channel(32);
+        let (force_close_tx, _) = tokio::sync::watch::channel(false);
         let http_client =
             crate::shared::ssrf::build_ssrf_safe_http_client(config.allow_private_upstream)?;
+        let proxied_http_client = match config.outbound_proxy.as_deref() {
+            Some(proxy_url) => Some(crate::shared::ssrf::build_ssrf_safe_proxied_http_client(
+                config.allow_private_upstream,
+                proxy_url,
+            )?),
+            None => None,
+        };
         Ok(Self {
             config: Arc::new(config),
             db,
             http_client,
+            proxied_http_client,
             auth_limiter: crate::features::auth::AuthRateLimiter::new(),
             rate_limiter: crate::features::keys::KeyRateLimiter::new(),
             inflight_limiter: crate::features::keys::UserInFlightLimiter::new(),
             router_state: crate::features::channels::ChannelRouterState::new(),
             live_hub: crate::features::observability::LiveTrafficHub::new(),
+            settlement_tracker: SettlementTracker::new(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
+            force_close_tx,
         })
+    }
+
+    pub fn trigger_force_close_streams(&self) {
+        let _ = self.force_close_tx.send_replace(true);
+    }
+
+    pub fn subscribe_force_close_streams(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let mut rx = self.force_close_tx.subscribe();
+        Box::pin(async move {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            let _ = rx.changed().await;
+        })
+    }
+
+    pub fn outbound_http_client(&self, use_outbound_proxy: bool) -> &reqwest::Client {
+        if use_outbound_proxy && let Some(ref proxied) = self.proxied_http_client {
+            proxied
+        } else {
+            &self.http_client
+        }
+    }
+
+    pub fn track_settlement(&self) -> SettlementTaskGuard {
+        self.settlement_tracker.track()
+    }
+
+    pub async fn wait_for_settlements(&self, timeout: Duration) -> bool {
+        self.settlement_tracker.wait_idle(timeout).await
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -299,6 +402,61 @@ pub async fn run_maintenance_cycle(
     }
 
     Ok((total_sessions, total_logs))
+}
+
+pub async fn serve_with_bounded_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    state: AppState,
+    shutdown_signal: F,
+    http_drain_timeout: Duration,
+    settlement_drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_res = {
+        let mut serve_fut = std::pin::pin!(
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                shutdown_signal.await;
+                let _ = drain_started_tx.send(());
+            })
+            .into_future()
+        );
+
+        let state_for_drain = state.clone();
+        tokio::select! {
+            res = &mut serve_fut => Some(res),
+            _ = async move {
+                let _ = drain_started_rx.await;
+                tokio::time::sleep(http_drain_timeout).await;
+                tracing::warn!(
+                    drain_timeout_ms = http_drain_timeout.as_millis(),
+                    "HTTP graceful drain reached deadline; signaling active streams to close and settle"
+                );
+                state_for_drain.trigger_force_close_streams();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            } => None,
+        }
+    };
+
+    state.initiate_shutdown();
+    if !state.wait_for_settlements(settlement_drain_timeout).await {
+        tracing::warn!(
+            active_settlements = state.settlement_tracker.active_count(),
+            "timed out waiting for background usage settlements during shutdown"
+        );
+    }
+
+    match serve_res {
+        Some(res) => res,
+        None => Ok(()),
+    }
 }
 
 pub fn spawn_maintenance_worker(state: AppState) -> tokio::task::JoinHandle<()> {

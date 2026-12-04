@@ -1,6 +1,7 @@
 //! Axum handlers for `/v1/models`, `/v1/chat/completions`, and narrow Playground contract.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -20,7 +21,7 @@ use tokio::task::JoinHandle;
 use super::domain::{
     MAX_CHAT_REQUEST_BYTES, SseFrameDelta, SseUsageAccumulator, compute_tps, extract_bearer_token,
     extract_embeddings_usage, extract_non_stream_usage_and_deltas, extract_prompt_text_bytes,
-    parse_chat_completions_request, parse_embeddings_request,
+    measure_json_map_text_bytes, parse_chat_completions_request, parse_embeddings_request,
 };
 use super::mock_upstream::{BoxByteStream, UpstreamAttemptSuccess, UpstreamStreamError};
 use super::settlement::{
@@ -32,14 +33,15 @@ use super::upstream::{
 };
 use crate::app::AppState;
 use crate::features::auth::{self, UserStatus};
-use crate::features::channels::{self, ModelPricingDto};
+use crate::features::channels::{self, ModelPricingDto, UpstreamCandidate};
 use crate::features::keys::{
-    self, AuthenticatedVirtualKey, InFlightPermit, InFlightRejection, QuotaRejection,
-    check_two_tier_quota, is_model_allowed,
+    self, AuthenticatedVirtualKey, InFlightPermit, InFlightRejection, check_two_tier_quota,
+    is_model_allowed,
 };
 use crate::shared::error::{
     ApiError, OpenAiError, extract_request_id, generate_request_id, now_ms,
 };
+use crate::shared::money::{ceil_token_cost_nano_usd, estimate_tokens_from_bytes};
 
 const MAX_CANDIDATE_ATTEMPTS: usize = 3;
 
@@ -117,6 +119,328 @@ pub(crate) type PlaygroundEventStream = Pin<Box<dyn Stream<Item = PlaygroundStre
 
 fn elapsed_ms(started: Instant) -> i64 {
     i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+#[derive(Debug)]
+enum ProxyAdmissionError {
+    InvalidApiKey(String),
+    AccountDisabled,
+    AccountNotFound,
+    PayloadTooLarge,
+    BadRequest(String),
+    ModelNotAllowed(String),
+    ModelNotFound(String),
+    InsufficientQuota(String),
+    RateLimited {
+        message: String,
+        retry_after_secs: u64,
+    },
+    NoHealthyChannels(String),
+    Internal(String),
+}
+
+impl ProxyAdmissionError {
+    fn into_openai_error(self) -> OpenAiError {
+        match self {
+            Self::InvalidApiKey(msg) => OpenAiError::invalid_api_key(msg),
+            Self::AccountDisabled => OpenAiError::new(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "account_disabled",
+                "User account is disabled",
+            ),
+            Self::AccountNotFound => OpenAiError::invalid_api_key("User account not found"),
+            Self::PayloadTooLarge => OpenAiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request_too_large",
+                format!(
+                    "Request payload exceeds maximum size of {} bytes",
+                    MAX_CHAT_REQUEST_BYTES
+                ),
+            ),
+            Self::BadRequest(msg) => OpenAiError::bad_request(msg),
+            Self::ModelNotAllowed(model) => OpenAiError::model_not_allowed(format!(
+                "Model '{model}' is not allowed for this virtual API key"
+            )),
+            Self::ModelNotFound(model) => OpenAiError::new(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "model_not_found",
+                format!("Model '{model}' does not exist or is currently disabled"),
+            ),
+            Self::InsufficientQuota(msg) => OpenAiError::insufficient_quota(msg),
+            Self::RateLimited {
+                message,
+                retry_after_secs,
+            } => OpenAiError::rate_limited(message, retry_after_secs),
+            Self::NoHealthyChannels(model) => OpenAiError::upstream_error(format!(
+                "No healthy upstream channels available for model '{model}'"
+            )),
+            Self::Internal(msg) => OpenAiError::internal(msg),
+        }
+    }
+
+    fn into_playground_stream(self, meta: PlaygroundStreamEvent) -> PlaygroundEventStream {
+        match self {
+            Self::InvalidApiKey(msg) => {
+                single_meta_and_error_stream(meta, 401, "INVALID_API_KEY", msg, None)
+            }
+            Self::AccountDisabled => single_meta_and_error_stream(
+                meta,
+                401,
+                "SESSION_EXPIRED",
+                "User account is disabled",
+                None,
+            ),
+            Self::AccountNotFound => single_meta_and_error_stream(
+                meta,
+                401,
+                "SESSION_EXPIRED",
+                "User account not found",
+                None,
+            ),
+            Self::PayloadTooLarge => single_meta_and_error_stream(
+                meta,
+                413,
+                "VALIDATION_FAILED",
+                format!(
+                    "Request payload exceeds maximum size of {} bytes",
+                    MAX_CHAT_REQUEST_BYTES
+                ),
+                None,
+            ),
+            Self::BadRequest(msg) => {
+                single_meta_and_error_stream(meta, 400, "VALIDATION_FAILED", msg, None)
+            }
+            Self::ModelNotAllowed(model) => single_meta_and_error_stream(
+                meta,
+                403,
+                "MODEL_NOT_ALLOWED",
+                format!("Model '{model}' is not allowed for this virtual key"),
+                None,
+            ),
+            Self::ModelNotFound(model) => single_meta_and_error_stream(
+                meta,
+                404,
+                "NOT_FOUND",
+                format!("Model '{model}' does not exist or is disabled"),
+                None,
+            ),
+            Self::InsufficientQuota(msg) => {
+                single_meta_and_error_stream(meta, 429, "INSUFFICIENT_QUOTA", msg, None)
+            }
+            Self::RateLimited {
+                message,
+                retry_after_secs,
+            } => single_meta_and_error_stream(
+                meta,
+                429,
+                "RATE_LIMITED",
+                message,
+                Some(retry_after_secs),
+            ),
+            Self::NoHealthyChannels(model) => single_meta_and_error_stream(
+                meta,
+                502,
+                "UPSTREAM_ERROR",
+                format!("No healthy upstream channels available for model '{model}'"),
+                None,
+            ),
+            Self::Internal(msg) => {
+                single_meta_and_error_stream(meta, 500, "INTERNAL_ERROR", msg, None)
+            }
+        }
+    }
+}
+
+struct AdmittedRoute {
+    pricing: ModelPricingDto,
+    inflight_permit: InFlightPermit,
+    candidates: Vec<UpstreamCandidate>,
+}
+
+fn extract_bounded_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ProxyAdmissionError> {
+    match body {
+        Ok(b) => Ok(b),
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(ProxyAdmissionError::PayloadTooLarge)
+        }
+        Err(_) => Err(ProxyAdmissionError::BadRequest(
+            "Failed to read request body".to_string(),
+        )),
+    }
+}
+
+fn compute_estimated_input_cost_nano_usd(
+    preflight_input_bytes: usize,
+    input_nano_per_1m: i64,
+) -> i64 {
+    let est_tokens = estimate_tokens_from_bytes(preflight_input_bytes);
+    ceil_token_cost_nano_usd(est_tokens, input_nano_per_1m.max(0)).unwrap_or(i64::MAX)
+}
+
+async fn preflight_vkey_wallet(
+    state: &AppState,
+    vkey: &AuthenticatedVirtualKey,
+) -> Result<i64, ProxyAdmissionError> {
+    let balance_nano_usd = match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id)
+        .await
+    {
+        Ok(Some((UserStatus::Active, bal))) => bal,
+        Ok(Some((UserStatus::Disabled, _))) => return Err(ProxyAdmissionError::AccountDisabled),
+        Ok(None) => return Err(ProxyAdmissionError::AccountNotFound),
+        Err(err) => {
+            tracing::error!(error = %err, "failed querying user balance for proxy preflight");
+            return Err(ProxyAdmissionError::Internal(
+                "Internal database error".to_string(),
+            ));
+        }
+    };
+
+    if let Err(quota_err) = check_two_tier_quota(
+        balance_nano_usd,
+        vkey.quota_limit_nano_usd,
+        vkey.quota_used_nano_usd,
+    ) {
+        return Err(ProxyAdmissionError::InsufficientQuota(
+            quota_err.into_openai_error().message,
+        ));
+    }
+
+    Ok(balance_nano_usd)
+}
+
+async fn authenticate_data_plane_subkey(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(AuthenticatedVirtualKey, i64), ProxyAdmissionError> {
+    let raw_token = extract_bearer_token(headers)
+        .map_err(|err| ProxyAdmissionError::InvalidApiKey(err.message))?;
+    let now = now_ms();
+    let vkey = keys::authenticate_bearer_key(&state.db.reader, raw_token, now)
+        .await
+        .map_err(|err| {
+            let oa = err.into_openai_error();
+            match oa.status {
+                StatusCode::TOO_MANY_REQUESTS => ProxyAdmissionError::InsufficientQuota(oa.message),
+                StatusCode::INTERNAL_SERVER_ERROR => ProxyAdmissionError::Internal(oa.message),
+                _ => ProxyAdmissionError::InvalidApiKey(oa.message),
+            }
+        })?;
+    let balance_nano_usd = preflight_vkey_wallet(state, &vkey).await?;
+    Ok((vkey, balance_nano_usd))
+}
+
+async fn admit_model_and_select_candidates(
+    state: &AppState,
+    vkey: &AuthenticatedVirtualKey,
+    balance_nano_usd: i64,
+    logical_model: &str,
+    preflight_input_bytes: usize,
+) -> Result<AdmittedRoute, ProxyAdmissionError> {
+    if !is_model_allowed(&vkey.allowed_models, logical_model) {
+        return Err(ProxyAdmissionError::ModelNotAllowed(
+            logical_model.to_string(),
+        ));
+    }
+
+    let pricing: ModelPricingDto =
+        match channels::get_model_pricing(&state.db.reader, logical_model).await {
+            Ok(Some(p)) if p.enabled => p,
+            Ok(_) => {
+                return Err(ProxyAdmissionError::ModelNotFound(
+                    logical_model.to_string(),
+                ));
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed querying model pricing");
+                return Err(ProxyAdmissionError::Internal(
+                    "Internal database error".to_string(),
+                ));
+            }
+        };
+
+    let estimated_input_cost_nano_usd =
+        compute_estimated_input_cost_nano_usd(preflight_input_bytes, pricing.input_nano_per_1m);
+
+    let inflight_permit = state
+        .inflight_limiter
+        .try_acquire(
+            &vkey.user_id,
+            &vkey.id,
+            balance_nano_usd,
+            vkey.quota_limit_nano_usd,
+            vkey.quota_used_nano_usd,
+            state.config.max_user_inflight,
+            state.config.inflight_reserve_nano_usd,
+            estimated_input_cost_nano_usd,
+        )
+        .map_err(|rej| match rej {
+            InFlightRejection::TooManyConcurrentRequests => ProxyAdmissionError::RateLimited {
+                message: "Too many concurrent in-flight requests for this account".to_string(),
+                retry_after_secs: 1,
+            },
+            InFlightRejection::InsufficientWalletBalance => ProxyAdmissionError::InsufficientQuota(
+                "Insufficient wallet balance to cover in-flight and estimated input cost"
+                    .to_string(),
+            ),
+            InFlightRejection::InsufficientVirtualKeyQuota => {
+                ProxyAdmissionError::InsufficientQuota(
+                    "Virtual key quota insufficient to cover in-flight and estimated input cost"
+                        .to_string(),
+                )
+            }
+        })?;
+
+    if let Err(retry_after_secs) = state.rate_limiter.check(&vkey.id, vkey.rpm_limit) {
+        return Err(ProxyAdmissionError::RateLimited {
+            message: format!("Virtual key rate limit ({} RPM) exceeded", vkey.rpm_limit),
+            retry_after_secs,
+        });
+    }
+
+    let candidates = channels::select_candidates_for_model(
+        &state.db.reader,
+        &state.config.master_key,
+        &state.router_state,
+        logical_model,
+        now_ms(),
+        MAX_CANDIDATE_ATTEMPTS,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err.message, "candidate selection failed");
+        ProxyAdmissionError::Internal("Failed to select upstream route".to_string())
+    })?;
+
+    if candidates.is_empty() {
+        return Err(ProxyAdmissionError::NoHealthyChannels(
+            logical_model.to_string(),
+        ));
+    }
+
+    Ok(AdmittedRoute {
+        pricing,
+        inflight_permit,
+        candidates,
+    })
+}
+
+fn json_ok_response(body: Bytes) -> Response {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 pub(super) async fn list_models_handler(
@@ -198,79 +522,14 @@ pub(super) async fn chat_completions_handler(
     let request_started = Instant::now();
     let request_id = extract_request_id(&extensions).unwrap_or_else(generate_request_id);
 
-    // 1. Bearer sub-key SHA-256 authentication (strictly ignores cookies)
-    let raw_token = match extract_bearer_token(&headers) {
-        Ok(tok) => tok,
-        Err(err) => return err.into_response(),
-    };
-
-    let now = now_ms();
-    let vkey = match keys::authenticate_bearer_key(&state.db.reader, raw_token, now).await {
-        Ok(vk) => vk,
+    let (vkey, balance_nano_usd) = match authenticate_data_plane_subkey(&state, &headers).await {
+        Ok(pair) => pair,
         Err(err) => return err.into_openai_error().into_response(),
     };
 
-    // 2. Account status + Two-tier quota preflight (zero write transaction)
-    let balance_nano_usd =
-        match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id).await {
-            Ok(Some((UserStatus::Active, bal))) => bal,
-            Ok(Some((UserStatus::Disabled, _))) => {
-                return OpenAiError::new(
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "account_disabled",
-                    "User account is disabled",
-                )
-                .into_response();
-            }
-            Ok(None) => {
-                return OpenAiError::invalid_api_key("User account not found").into_response();
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed querying user balance for proxy preflight");
-                return OpenAiError::internal("Internal database error").into_response();
-            }
-        };
-
-    if let Err(quota_err) = check_two_tier_quota(
-        balance_nano_usd,
-        vkey.quota_limit_nano_usd,
-        vkey.quota_used_nano_usd,
-    ) {
-        return quota_err.into_openai_error().into_response();
-    }
-
-    let inflight_permit = match state.inflight_limiter.try_acquire(
-        &vkey.user_id,
-        &vkey.id,
-        balance_nano_usd,
-        vkey.quota_limit_nano_usd,
-        vkey.quota_used_nano_usd,
-        state.config.max_user_inflight,
-        state.config.inflight_reserve_nano_usd,
-    ) {
-        Ok(permit) => permit,
-        Err(rej) => return rej.into_openai_error().into_response(),
-    };
-
-    // Parse & validate OpenAI request JSON (mapping > 8 MiB rejections to OpenAI JSON 413)
-    let body = match body {
+    let body = match extract_bounded_body(body) {
         Ok(b) => b,
-        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return OpenAiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                "request_too_large",
-                format!(
-                    "Request payload exceeds maximum size of {} bytes",
-                    MAX_CHAT_REQUEST_BYTES
-                ),
-            )
-            .into_response();
-        }
-        Err(_) => {
-            return OpenAiError::bad_request("Failed to read request body").into_response();
-        }
+        Err(err) => return err.into_openai_error().into_response(),
     };
 
     let parsed_req = match parse_chat_completions_request(&body) {
@@ -278,66 +537,22 @@ pub(super) async fn chat_completions_handler(
         Err(err) => return err.into_response(),
     };
 
-    // 3. Sub-key model allowlist + active model pricing check
-    if !is_model_allowed(&vkey.allowed_models, &parsed_req.logical_model) {
-        return OpenAiError::model_not_allowed(format!(
-            "Model '{}' is not allowed for this virtual API key",
-            parsed_req.logical_model
-        ))
-        .into_response();
-    }
-
-    let pricing: ModelPricingDto =
-        match channels::get_model_pricing(&state.db.reader, &parsed_req.logical_model).await {
-            Ok(Some(p)) if p.enabled => p,
-            Ok(_) => {
-                return OpenAiError::new(
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    "model_not_found",
-                    format!(
-                        "Model '{}' does not exist or is currently disabled",
-                        parsed_req.logical_model
-                    ),
-                )
-                .into_response();
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed querying model pricing");
-                return OpenAiError::internal("Internal database error").into_response();
-            }
-        };
-
-    // 4. GCRA per-key RPM rate limit check (429 rate_limit_exceeded + Retry-After)
-    if let Err(rpm_err) = state.rate_limiter.check_openai(&vkey.id, vkey.rpm_limit) {
-        return rpm_err.into_response();
-    }
-
-    // 5. Select up to 3 upstream candidates (zero write transaction)
-    let candidates = match channels::select_candidates_for_model(
-        &state.db.reader,
-        &state.config.master_key,
-        &state.router_state,
+    let AdmittedRoute {
+        pricing,
+        inflight_permit,
+        candidates,
+    } = match admit_model_and_select_candidates(
+        &state,
+        &vkey,
+        balance_nano_usd,
         &parsed_req.logical_model,
-        now_ms(),
-        MAX_CANDIDATE_ATTEMPTS,
+        parsed_req.preflight_input_bytes,
     )
     .await
     {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::error!(error = %err.message, "candidate selection failed");
-            return OpenAiError::internal("Failed to select upstream route").into_response();
-        }
+        Ok(route) => route,
+        Err(err) => return err.into_openai_error().into_response(),
     };
-
-    if candidates.is_empty() {
-        return OpenAiError::upstream_error(format!(
-            "No healthy upstream channels available for model '{}'",
-            parsed_req.logical_model
-        ))
-        .into_response();
-    }
 
     let last_candidate_meta = candidates
         .last()
@@ -423,19 +638,7 @@ pub(super) async fn chat_completions_handler(
                 return OpenAiError::internal("Failed to settle request usage").into_response();
             }
 
-            let mut resp = Response::new(Body::from(body));
-            *resp.status_mut() = StatusCode::OK;
-            let hdrs = resp.headers_mut();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            hdrs.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            resp
+            json_ok_response(body)
         }
         UpstreamAttemptSuccess::Stream {
             first_chunk,
@@ -496,79 +699,14 @@ pub(super) async fn embeddings_handler(
     let request_started = Instant::now();
     let request_id = extract_request_id(&extensions).unwrap_or_else(generate_request_id);
 
-    // 1. Bearer sub-key SHA-256 authentication (strictly ignores cookies)
-    let raw_token = match extract_bearer_token(&headers) {
-        Ok(tok) => tok,
-        Err(err) => return err.into_response(),
-    };
-
-    let now = now_ms();
-    let vkey = match keys::authenticate_bearer_key(&state.db.reader, raw_token, now).await {
-        Ok(vk) => vk,
+    let (vkey, balance_nano_usd) = match authenticate_data_plane_subkey(&state, &headers).await {
+        Ok(pair) => pair,
         Err(err) => return err.into_openai_error().into_response(),
     };
 
-    // 2. Account status + Two-tier quota preflight + InFlight concurrency & soft-watermark guard
-    let balance_nano_usd = match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id)
-        .await
-    {
-        Ok(Some((UserStatus::Active, bal))) => bal,
-        Ok(Some((UserStatus::Disabled, _))) => {
-            return OpenAiError::new(
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                "account_disabled",
-                "User account is disabled",
-            )
-            .into_response();
-        }
-        Ok(None) => {
-            return OpenAiError::invalid_api_key("User account not found").into_response();
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "failed querying user balance for embeddings preflight");
-            return OpenAiError::internal("Internal database error").into_response();
-        }
-    };
-
-    if let Err(quota_err) = check_two_tier_quota(
-        balance_nano_usd,
-        vkey.quota_limit_nano_usd,
-        vkey.quota_used_nano_usd,
-    ) {
-        return quota_err.into_openai_error().into_response();
-    }
-
-    let inflight_permit = match state.inflight_limiter.try_acquire(
-        &vkey.user_id,
-        &vkey.id,
-        balance_nano_usd,
-        vkey.quota_limit_nano_usd,
-        vkey.quota_used_nano_usd,
-        state.config.max_user_inflight,
-        state.config.inflight_reserve_nano_usd,
-    ) {
-        Ok(permit) => permit,
-        Err(rej) => return rej.into_openai_error().into_response(),
-    };
-
-    let body = match body {
+    let body = match extract_bounded_body(body) {
         Ok(b) => b,
-        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return OpenAiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                "request_too_large",
-                format!(
-                    "Request payload exceeds maximum size of {} bytes",
-                    MAX_CHAT_REQUEST_BYTES
-                ),
-            )
-            .into_response();
-        }
-        Err(_) => {
-            return OpenAiError::bad_request("Failed to read request body").into_response();
-        }
+        Err(err) => return err.into_openai_error().into_response(),
     };
 
     let parsed_req = match parse_embeddings_request(&body) {
@@ -576,66 +714,22 @@ pub(super) async fn embeddings_handler(
         Err(err) => return err.into_response(),
     };
 
-    // 3. Sub-key model allowlist + active model pricing check
-    if !is_model_allowed(&vkey.allowed_models, &parsed_req.logical_model) {
-        return OpenAiError::model_not_allowed(format!(
-            "Model '{}' is not allowed for this virtual API key",
-            parsed_req.logical_model
-        ))
-        .into_response();
-    }
-
-    let pricing: ModelPricingDto =
-        match channels::get_model_pricing(&state.db.reader, &parsed_req.logical_model).await {
-            Ok(Some(p)) if p.enabled => p,
-            Ok(_) => {
-                return OpenAiError::new(
-                    StatusCode::NOT_FOUND,
-                    "invalid_request_error",
-                    "model_not_found",
-                    format!(
-                        "Model '{}' does not exist or is currently disabled",
-                        parsed_req.logical_model
-                    ),
-                )
-                .into_response();
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed querying embeddings model pricing");
-                return OpenAiError::internal("Internal database error").into_response();
-            }
-        };
-
-    // 4. GCRA per-key RPM rate limit check
-    if let Err(rpm_err) = state.rate_limiter.check_openai(&vkey.id, vkey.rpm_limit) {
-        return rpm_err.into_response();
-    }
-
-    // 5. Select up to 3 upstream candidates
-    let candidates = match channels::select_candidates_for_model(
-        &state.db.reader,
-        &state.config.master_key,
-        &state.router_state,
+    let AdmittedRoute {
+        pricing,
+        inflight_permit,
+        candidates,
+    } = match admit_model_and_select_candidates(
+        &state,
+        &vkey,
+        balance_nano_usd,
         &parsed_req.logical_model,
-        now_ms(),
-        MAX_CANDIDATE_ATTEMPTS,
+        parsed_req.preflight_input_bytes,
     )
     .await
     {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::error!(error = %err.message, "embeddings candidate selection failed");
-            return OpenAiError::internal("Failed to select upstream route").into_response();
-        }
+        Ok(route) => route,
+        Err(err) => return err.into_openai_error().into_response(),
     };
-
-    if candidates.is_empty() {
-        return OpenAiError::upstream_error(format!(
-            "No healthy upstream channels available for model '{}'",
-            parsed_req.logical_model
-        ))
-        .into_response();
-    }
 
     let last_candidate_meta = candidates
         .last()
@@ -719,19 +813,7 @@ pub(super) async fn embeddings_handler(
                 return OpenAiError::internal("Failed to settle request usage").into_response();
             }
 
-            let mut resp = Response::new(Body::from(body));
-            *resp.status_mut() = StatusCode::OK;
-            let hdrs = resp.headers_mut();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            hdrs.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            resp
+            json_ok_response(body)
         }
         UpstreamAttemptSuccess::Stream { .. } => {
             drop(inflight_permit);
@@ -750,6 +832,7 @@ struct PlaygroundActiveStream {
     pending_events: VecDeque<PlaygroundStreamEvent>,
     terminal_error: Option<PlaygroundStreamEvent>,
     upstream: Option<BoxByteStream>,
+    force_close: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     accumulator: SseUsageAccumulator,
     settlement_handle: Option<JoinHandle<Result<(SettlementOutcome, i64), ApiError>>>,
     settled: bool,
@@ -775,6 +858,7 @@ impl PlaygroundActiveStream {
         }
 
         let ttft_ms = ctx.ttft_ms;
+        let force_close = state.subscribe_force_close_streams();
         Self {
             state,
             ctx: Some(ctx),
@@ -783,6 +867,7 @@ impl PlaygroundActiveStream {
             pending_events,
             terminal_error: None,
             upstream: Some(rest),
+            force_close: Some(force_close),
             accumulator,
             settlement_handle: None,
             settled: false,
@@ -798,6 +883,7 @@ impl PlaygroundActiveStream {
         }
         self.settled = true;
         self.upstream = None;
+        self.force_close = None;
         for delta in self.accumulator.finish() {
             self.pending_events
                 .push_back(delta_to_playground_event(delta));
@@ -833,7 +919,9 @@ impl PlaygroundActiveStream {
             drop(permit);
             return None;
         };
+        let settlement_guard = state.track_settlement();
         Some(rt.spawn(async move {
+            let _settlement_guard = settlement_guard;
             let res = settle_completed_request(&state, input).await;
             drop(permit);
             let outcome = res?;
@@ -899,6 +987,21 @@ impl Stream for PlaygroundActiveStream {
 
             if this.settled {
                 return Poll::Ready(None);
+            }
+
+            if let Some(fc) = this.force_close.as_mut()
+                && fc.as_mut().poll(cx).is_ready()
+            {
+                this.force_close = None;
+                this.terminal_error = Some(PlaygroundStreamEvent::Error {
+                    status: 503,
+                    code: "SERVER_SHUTTING_DOWN".to_string(),
+                    message: "Gateway is shutting down; partial stream usage settled".to_string(),
+                    retry_after_sec: Some(1),
+                });
+                this.settlement_handle =
+                    this.spawn_settlement_once(Some("CLIENT_DISCONNECTED".to_string()));
+                continue;
             }
 
             let Some(upstream) = this.upstream.as_mut() else {
@@ -1000,164 +1103,9 @@ pub(crate) fn execute_playground_completion(
             );
         }
 
-        // 1. User status & two-tier quota preflight
-        let balance_nano_usd =
-            match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id).await {
-                Ok(Some((UserStatus::Active, bal))) => bal,
-                Ok(Some((UserStatus::Disabled, _))) => {
-                    return single_meta_and_error_stream(
-                        meta,
-                        401,
-                        "SESSION_EXPIRED",
-                        "User account is disabled",
-                        None,
-                    );
-                }
-                Ok(None) => {
-                    return single_meta_and_error_stream(
-                        meta,
-                        401,
-                        "SESSION_EXPIRED",
-                        "User account not found",
-                        None,
-                    );
-                }
-                Err(_) => {
-                    return single_meta_and_error_stream(
-                        meta,
-                        500,
-                        "INTERNAL_ERROR",
-                        "Failed to load account balance",
-                        None,
-                    );
-                }
-            };
-
-        if let Err(quota_err) = check_two_tier_quota(
-            balance_nano_usd,
-            vkey.quota_limit_nano_usd,
-            vkey.quota_used_nano_usd,
-        ) {
-            let msg = match quota_err {
-                QuotaRejection::WalletBalanceExhausted => "Insufficient wallet balance",
-                QuotaRejection::VirtualKeyQuotaExceeded => "Virtual key quota limit exceeded",
-            };
-            return single_meta_and_error_stream(meta, 429, "INSUFFICIENT_QUOTA", msg, None);
-        }
-
-        let inflight_permit = match state.inflight_limiter.try_acquire(
-            &vkey.user_id,
-            &vkey.id,
-            balance_nano_usd,
-            vkey.quota_limit_nano_usd,
-            vkey.quota_used_nano_usd,
-            state.config.max_user_inflight,
-            state.config.inflight_reserve_nano_usd,
-        ) {
-            Ok(permit) => permit,
-            Err(InFlightRejection::TooManyConcurrentRequests) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    429,
-                    "RATE_LIMITED",
-                    "Too many concurrent in-flight requests for this account",
-                    Some(1),
-                );
-            }
-            Err(InFlightRejection::InsufficientWalletBalance) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    429,
-                    "INSUFFICIENT_QUOTA",
-                    "Insufficient wallet balance to cover concurrent in-flight requests",
-                    None,
-                );
-            }
-            Err(InFlightRejection::InsufficientVirtualKeyQuota) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    429,
-                    "INSUFFICIENT_QUOTA",
-                    "Virtual key quota insufficient to cover concurrent in-flight requests",
-                    None,
-                );
-            }
-        };
-
-        // 2. Allowlist & model pricing check
-        if !is_model_allowed(&vkey.allowed_models, &logical_model) {
-            return single_meta_and_error_stream(
-                meta,
-                403,
-                "MODEL_NOT_ALLOWED",
-                format!("Model '{logical_model}' is not allowed for this virtual key"),
-                None,
-            );
-        }
-
-        let pricing = match channels::get_model_pricing(&state.db.reader, &logical_model).await {
-            Ok(Some(p)) if p.enabled => p,
-            Ok(_) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    404,
-                    "NOT_FOUND",
-                    format!("Model '{logical_model}' does not exist or is disabled"),
-                    None,
-                );
-            }
-            Err(_) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    500,
-                    "INTERNAL_ERROR",
-                    "Failed to load model pricing",
-                    None,
-                );
-            }
-        };
-
-        // 3. GCRA RPM check
-        if let Err(api_err) = state.rate_limiter.check_api(&vkey.id, vkey.rpm_limit) {
-            return single_meta_and_error_stream(
-                meta,
-                api_err.status.as_u16(),
-                api_err.code.into_owned(),
-                api_err.message,
-                api_err.retry_after_secs,
-            );
-        }
-
-        // 4. Select candidates
-        let candidates = match channels::select_candidates_for_model(
-            &state.db.reader,
-            &state.config.master_key,
-            &state.router_state,
-            &logical_model,
-            now_ms(),
-            MAX_CANDIDATE_ATTEMPTS,
-        )
-        .await
-        {
-            Ok(list) if !list.is_empty() => list,
-            Ok(_) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    502,
-                    "UPSTREAM_ERROR",
-                    format!("No healthy upstream channels available for model '{logical_model}'"),
-                    None,
-                );
-            }
-            Err(err) => {
-                return single_meta_and_error_stream(
-                    meta,
-                    500,
-                    "INTERNAL_ERROR",
-                    err.message,
-                    None,
-                );
-            }
+        let balance_nano_usd = match preflight_vkey_wallet(&state, &vkey).await {
+            Ok(bal) => bal,
+            Err(err) => return err.into_playground_stream(meta),
         };
 
         // Build OpenAI payload Map
@@ -1178,6 +1126,24 @@ pub(crate) fn execute_playground_completion(
         if let Some(temp) = spec.temperature {
             raw_body.insert("temperature".to_string(), json!(temp));
         }
+        let preflight_input_bytes = prompt_bytes.max(measure_json_map_text_bytes(&raw_body));
+
+        let AdmittedRoute {
+            pricing,
+            inflight_permit,
+            candidates,
+        } = match admit_model_and_select_candidates(
+            &state,
+            &vkey,
+            balance_nano_usd,
+            &logical_model,
+            preflight_input_bytes,
+        )
+        .await
+        {
+            Ok(route) => route,
+            Err(err) => return err.into_playground_stream(meta),
+        };
 
         let last_candidate_meta = candidates
             .last()

@@ -45,6 +45,7 @@ async fn spawn_harness(dir: &TempDir, db_label: &str) -> TestHarness {
         admin_password: Some("StrongAdminPass#2026".to_string()),
         cookie_secure: Some(false),
         allow_private_upstream: false,
+        outbound_proxy: None,
         dist_dir: None,
         ..CliArgs::default()
     };

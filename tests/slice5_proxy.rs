@@ -60,6 +60,7 @@ async fn spawn_harness(
         admin_password: Some("StrongAdminPass#2026".to_string()),
         cookie_secure: Some(false),
         allow_private_upstream,
+        outbound_proxy: None,
         dist_dir: None,
         ..CliArgs::default()
     };

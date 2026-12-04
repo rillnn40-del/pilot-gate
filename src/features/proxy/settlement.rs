@@ -80,6 +80,7 @@ pub(super) async fn settle_completed_request(
     state: &AppState,
     input: SettlementInput,
 ) -> Result<SettlementOutcome, ApiError> {
+    let _settlement_guard = state.track_settlement();
     let (prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage) =
         match input.exact_usage {
             Some(u) => (

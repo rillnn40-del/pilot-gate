@@ -1104,6 +1104,29 @@ pub(crate) async fn record_upstream_key_failure(
     Ok(cooldown_until_ms)
 }
 
+pub(crate) async fn record_upstream_key_diagnostic_error(
+    db: &DbPools,
+    key_id: &str,
+    error_summary: &str,
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    let sanitized_err = sanitize_error_summary(error_summary);
+    let mut tx = db.begin_immediate().await?;
+    sqlx::query(
+        "UPDATE channel_keys
+         SET last_error = ?,
+             last_used_at_ms = ?
+         WHERE id = ?",
+    )
+    .bind(&sanitized_err)
+    .bind(now_ms)
+    .bind(key_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(crate) async fn ensure_dev_channels_and_pricings(
     config: &AppConfig,
     db: &DbPools,

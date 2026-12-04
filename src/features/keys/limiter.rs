@@ -245,7 +245,7 @@ mod tests {
 
         // 1. Single non-concurrent request with tiny positive balance (500 nano-USD) is allowed (ADR-02)
         let p0 = limiter
-            .try_acquire("u1", "k1", 500, None, 0, 16, 10_000_000)
+            .try_acquire("u1", "k1", 500, None, 0, 16, 10_000_000, 900)
             .expect("single request with 500 nano-USD must pass");
         assert_eq!(limiter.active_for_user("u1"), 1);
         assert_eq!(limiter.active_for_key("k1"), 1);
@@ -255,11 +255,11 @@ mod tests {
         // 2. Malicious tenant with 100_000 nano-USD ($0.0001) firing 30 concurrent streams:
         //    #1 allowed (u_active=0 -> floor=0), #2..30 rejected (100_000 <= 1 * 10_000_000)
         let p_first = limiter
-            .try_acquire("u_mal", "k_mal", 100_000, None, 0, 16, 10_000_000)
+            .try_acquire("u_mal", "k_mal", 100_000, None, 0, 16, 10_000_000, 1_000)
             .expect("first stream allowed");
         for _ in 1..30 {
             let rej = limiter
-                .try_acquire("u_mal", "k_mal", 100_000, None, 0, 16, 10_000_000)
+                .try_acquire("u_mal", "k_mal", 100_000, None, 0, 16, 10_000_000, 1_000)
                 .unwrap_err();
             assert_eq!(rej, InFlightRejection::InsufficientWalletBalance);
         }
@@ -276,6 +276,7 @@ mod tests {
                 0,
                 16,
                 10_000_000,
+                1_000,
             )
             .expect("first key stream allowed");
         let rej_key = limiter
@@ -287,6 +288,7 @@ mod tests {
                 0,
                 16,
                 10_000_000,
+                1_000,
             )
             .unwrap_err();
         assert_eq!(rej_key, InFlightRejection::InsufficientVirtualKeyQuota);
@@ -294,17 +296,118 @@ mod tests {
 
         // 4. Hard user concurrency cap (`max_user_inflight = 2`)
         let c1 = limiter
-            .try_acquire("u_cap", "k_a", 100_000_000_000, None, 0, 2, 10_000_000)
+            .try_acquire("u_cap", "k_a", 100_000_000_000, None, 0, 2, 10_000_000, 0)
             .unwrap();
         let c2 = limiter
-            .try_acquire("u_cap", "k_b", 100_000_000_000, None, 0, 2, 10_000_000)
+            .try_acquire("u_cap", "k_b", 100_000_000_000, None, 0, 2, 10_000_000, 0)
             .unwrap();
         let cap_rej = limiter
-            .try_acquire("u_cap", "k_b", 100_000_000_000, None, 0, 2, 10_000_000)
+            .try_acquire("u_cap", "k_b", 100_000_000_000, None, 0, 2, 10_000_000, 0)
             .unwrap_err();
         assert_eq!(cap_rej, InFlightRejection::TooManyConcurrentRequests);
         drop((c1, c2));
         assert_eq!(limiter.tracked_entries(), (0, 0));
+    }
+
+    #[test]
+    fn inflight_limiter_blocks_single_large_payload_freeloading_and_concurrent_input_overdraft() {
+        let limiter = UserInFlightLimiter::new();
+
+        // 1. 1 nano-USD or 500 nano-USD balance sending $0.05 (50_000_000 nano-USD) estimated input -> rejected on #1!
+        for tiny_bal in [1_i64, 500_i64] {
+            let rej = limiter
+                .try_acquire(
+                    "u_freeloader",
+                    "k_free",
+                    tiny_bal,
+                    None,
+                    0,
+                    16,
+                    10_000_000,
+                    50_000_000,
+                )
+                .unwrap_err();
+            assert_eq!(rej, InFlightRejection::InsufficientWalletBalance);
+        }
+
+        // 2. $1.00 balance firing 2 concurrent $0.80 estimated input requests -> #1 allowed, #2 rejected ($1.001 < $1.60)!
+        let hold_1 = limiter
+            .try_acquire(
+                "u_burst",
+                "k_burst",
+                1_000_000_000,
+                None,
+                0,
+                16,
+                10_000_000,
+                800_000_000,
+            )
+            .expect("first $0.80 request must pass with $1.00 balance");
+        let burst_rej = limiter
+            .try_acquire(
+                "u_burst",
+                "k_burst",
+                1_000_000_000,
+                None,
+                0,
+                16,
+                10_000_000,
+                800_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(burst_rej, InFlightRejection::InsufficientWalletBalance);
+
+        // Dropping hold_1 releases the $0.80 reservation cleanly
+        drop(hold_1);
+        assert_eq!(limiter.tracked_entries(), (0, 0));
+        let hold_after_drop = limiter
+            .try_acquire(
+                "u_burst",
+                "k_burst",
+                1_000_000_000,
+                None,
+                0,
+                16,
+                10_000_000,
+                800_000_000,
+            )
+            .expect("request after drop must pass");
+        drop(hold_after_drop);
+        assert_eq!(limiter.tracked_entries(), (0, 0));
+
+        // 3. Sub-key quota $1.00 with rich wallet ($100) firing 2 concurrent $0.80 requests -> #2 rejected!
+        let key_hold_1 = limiter
+            .try_acquire(
+                "u_rich_2",
+                "k_one_dollar",
+                100_000_000_000,
+                Some(1_000_000_000),
+                0,
+                16,
+                10_000_000,
+                800_000_000,
+            )
+            .expect("first $0.80 key request must pass");
+        let key_rej = limiter
+            .try_acquire(
+                "u_rich_2",
+                "k_one_dollar",
+                100_000_000_000,
+                Some(1_000_000_000),
+                0,
+                16,
+                10_000_000,
+                800_000_000,
+            )
+            .unwrap_err();
+        assert_eq!(key_rej, InFlightRejection::InsufficientVirtualKeyQuota);
+        drop(key_hold_1);
+
+        // 4. Zero reserve disables $0.001 tail grace strictly
+        let strict_rej = limiter
+            .try_acquire("u_strict", "k_strict", 500, None, 0, 16, 0, 900)
+            .unwrap_err();
+        assert_eq!(strict_rej, InFlightRejection::InsufficientWalletBalance);
     }
 }
 
@@ -332,10 +435,18 @@ impl InFlightRejection {
     }
 }
 
+const TAIL_PENETRATION_GRACE_NANO_USD: i128 = 1_000_000;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct InFlightSlot {
+    count: usize,
+    reserved_nano_usd: i128,
+}
+
 #[derive(Debug, Default)]
 struct InFlightTable {
-    by_user: HashMap<String, usize>,
-    by_key: HashMap<String, usize>,
+    by_user: HashMap<String, InFlightSlot>,
+    by_key: HashMap<String, InFlightSlot>,
 }
 
 #[derive(Clone, Default)]
@@ -358,6 +469,7 @@ pub struct InFlightPermit {
     table: Arc<Mutex<InFlightTable>>,
     user_id: String,
     key_id: String,
+    hold_nano_usd: i128,
 }
 
 impl Drop for InFlightPermit {
@@ -366,15 +478,17 @@ impl Drop for InFlightPermit {
             .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = guard.by_user.get_mut(&self.user_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(slot) = guard.by_user.get_mut(&self.user_id) {
+            slot.count = slot.count.saturating_sub(1);
+            slot.reserved_nano_usd = (slot.reserved_nano_usd - self.hold_nano_usd).max(0);
+            if slot.count == 0 {
                 guard.by_user.remove(&self.user_id);
             }
         }
-        if let Some(count) = guard.by_key.get_mut(&self.key_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(slot) = guard.by_key.get_mut(&self.key_id) {
+            slot.count = slot.count.saturating_sub(1);
+            slot.reserved_nano_usd = (slot.reserved_nano_usd - self.hold_nano_usd).max(0);
+            if slot.count == 0 {
                 guard.by_key.remove(&self.key_id);
             }
         }
@@ -396,40 +510,63 @@ impl UserInFlightLimiter {
         key_quota_used_nano_usd: i64,
         max_user_inflight: usize,
         reserve_nano_usd: i64,
+        estimated_input_cost_nano_usd: i64,
     ) -> Result<InFlightPermit, InFlightRejection> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let u_active = guard.by_user.get(user_id).copied().unwrap_or(0);
-        if u_active >= max_user_inflight {
+        let u_slot = guard.by_user.get(user_id).copied().unwrap_or_default();
+        if u_slot.count >= max_user_inflight {
             return Err(InFlightRejection::TooManyConcurrentRequests);
         }
 
         let reserve = i128::from(reserve_nano_usd.max(0));
-        let u_active_u64 = u64::try_from(u_active).unwrap_or(u64::MAX);
-        let required_wallet_floor = i128::from(u_active_u64).saturating_mul(reserve);
-        if i128::from(balance_nano_usd) <= required_wallet_floor {
+        let est = i128::from(estimated_input_cost_nano_usd.max(0));
+        let grace = if reserve > 0 {
+            TAIL_PENETRATION_GRACE_NANO_USD
+        } else {
+            0
+        };
+
+        let wallet_bal = i128::from(balance_nano_usd);
+        if wallet_bal <= u_slot.reserved_nano_usd {
+            return Err(InFlightRejection::InsufficientWalletBalance);
+        }
+        if est > 0
+            && wallet_bal.saturating_add(grace) < u_slot.reserved_nano_usd.saturating_add(est)
+        {
             return Err(InFlightRejection::InsufficientWalletBalance);
         }
 
-        let k_active = guard.by_key.get(key_id).copied().unwrap_or(0);
+        let k_slot = guard.by_key.get(key_id).copied().unwrap_or_default();
         if let Some(limit) = key_quota_limit_nano_usd {
-            let k_active_u64 = u64::try_from(k_active).unwrap_or(u64::MAX);
-            let required_key_floor = i128::from(k_active_u64).saturating_mul(reserve);
-            if i128::from(limit) - i128::from(key_quota_used_nano_usd) <= required_key_floor {
+            let remaining = i128::from(limit) - i128::from(key_quota_used_nano_usd);
+            if remaining <= k_slot.reserved_nano_usd {
+                return Err(InFlightRejection::InsufficientVirtualKeyQuota);
+            }
+            if est > 0
+                && remaining.saturating_add(grace) < k_slot.reserved_nano_usd.saturating_add(est)
+            {
                 return Err(InFlightRejection::InsufficientVirtualKeyQuota);
             }
         }
 
-        *guard.by_user.entry(user_id.to_string()).or_insert(0) += 1;
-        *guard.by_key.entry(key_id.to_string()).or_insert(0) += 1;
+        let hold = reserve.max(est);
+        let u_entry = guard.by_user.entry(user_id.to_string()).or_default();
+        u_entry.count += 1;
+        u_entry.reserved_nano_usd = u_entry.reserved_nano_usd.saturating_add(hold);
+
+        let k_entry = guard.by_key.entry(key_id.to_string()).or_default();
+        k_entry.count += 1;
+        k_entry.reserved_nano_usd = k_entry.reserved_nano_usd.saturating_add(hold);
 
         Ok(InFlightPermit {
             table: Arc::clone(&self.inner),
             user_id: user_id.to_string(),
             key_id: key_id.to_string(),
+            hold_nano_usd: hold,
         })
     }
 
@@ -439,8 +576,7 @@ impl UserInFlightLimiter {
             .unwrap_or_else(|p| p.into_inner())
             .by_user
             .get(user_id)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |s| s.count)
     }
 
     pub fn active_for_key(&self, key_id: &str) -> usize {
@@ -449,8 +585,7 @@ impl UserInFlightLimiter {
             .unwrap_or_else(|p| p.into_inner())
             .by_key
             .get(key_id)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |s| s.count)
     }
 
     pub fn tracked_entries(&self) -> (usize, usize) {
