@@ -13,7 +13,7 @@ export interface LogsQueryFilter {
 }
 
 /**
- * 全站唯一 TanStack Query Key 工厂（对齐 docs/contracts.md 第 5 节缓存拓扑）。
+ * 全站唯一 TanStack Query Key 工厂。
  * 包含筛选条件的接口必须将筛选快照完整放入 queryKey，杜绝切筛选串缓存。
  */
 export const queryKeys = {

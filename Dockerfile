@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build single-bundle React 19 + Vite 8 (Rolldown) SPA
 # ==============================================================================
-FROM node:20-alpine AS web-builder
+FROM node:22-alpine AS web-builder
 WORKDIR /build/web
 
 COPY web/package.json web/package-lock.json ./

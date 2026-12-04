@@ -8,7 +8,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 15s
     ports:
-      - "${PILOT_HOST_PORT:-8080}:8080"
+      # 默认仅绑定宿主机回环地址（配合宿主机 Caddy/Nginx 反代，避免绕过 Linux 防火墙直暴公网）
+      # 若需局域网直连容器端口，可在 .env 中设 PILOT_HOST_BIND=0.0.0.0
+      - "${PILOT_HOST_BIND:-127.0.0.1}:${PILOT_HOST_PORT:-8080}:8080"
     environment:
       PILOT_BIND_ADDR: "0.0.0.0:8080"
       PILOT_DATABASE_URL: "sqlite:///data/pilot-gate.db?mode=rwc"
@@ -21,13 +23,13 @@ services:
       PILOT_LOG_RETENTION_DAYS: "${PILOT_LOG_RETENTION_DAYS:-30}"
       PILOT_LOG_FORMAT: "${PILOT_LOG_FORMAT:-json}"
       PILOT_MASTER_KEY: "${PILOT_MASTER_KEY:?Set PILOT_MASTER_KEY in .env (e.g. openssl rand -base64 32)}"
-      PILOT_ADMIN_EMAIL: "${PILOT_ADMIN_EMAIL:?Set PILOT_ADMIN_EMAIL in .env}"
-      PILOT_ADMIN_PASSWORD: "${PILOT_ADMIN_PASSWORD:?Set PILOT_ADMIN_PASSWORD in .env}"
+      # 初始管理员邮箱与口令仅首次建库引导必填；首启完成后可从 .env 移除明文口令
+      PILOT_ADMIN_EMAIL: "${PILOT_ADMIN_EMAIL:-}"
+      PILOT_ADMIN_PASSWORD: "${PILOT_ADMIN_PASSWORD:-}"
     volumes:
       - pilot_data:/data
-    # Note: The runtime image uses `gcr.io/distroless/cc-debian12:nonroot` (no shell/curl inside the container).
-    # Configure your reverse proxy, orchestrator, or host monitor to probe HTTP `GET http://127.0.0.1:8080/healthz`
-    # (returns `200 OK` when healthy and `503 Service Unavailable` immediately upon SIGTERM drain).
+    # Runtime uses `gcr.io/distroless/cc-debian12:nonroot` (no shell/curl inside container).
+    # Probe HTTP `GET http://127.0.0.1:8080/healthz` from host/reverse-proxy (`200 OK` healthy, `503` draining).
 
 volumes:
   pilot_data:

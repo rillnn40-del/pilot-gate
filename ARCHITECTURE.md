@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — Pilot Gate 系统拓扑、模块边界与架构决策记录
 
-> 本文件描述仓库的稳定宏观结构、依赖方向与刻意为之的工程取舍（ADR）。修改模块划分、核心表结构或跨层协议时必须同步更新本文件；禁止在此记录易腐烂的具体行号。
+> 本文件描述仓库的稳定宏观结构、依赖方向、跨层协议契约与刻意为之的工程取舍（ADR）。修改模块划分、核心表结构或跨层协议时必须同步更新本文件；禁止在此记录易腐烂的具体行号。
 
 ---
 
@@ -21,8 +21,8 @@ flowchart LR
     WriterPool -->|"脱敏事件摘要"| LiveBus["tokio::sync::broadcast -> 管理端 1Hz SSE"]
 ```
 
-- **数据面（`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`）**：仅认 `Authorization: Bearer sk-pilot-...`，不读取 Cookie，免疫跨站请求伪造；仅在 `/v1` 子树内局部挂载无凭据（禁止 `allow_credentials(true)`）的 `CorsLayer`，放行浏览器端直连 SDK 的 `OPTIONS` 预检，绝不外溢至管控面。
-- **管控面（`{ADMIN_PATH}/*`，默认 `/console`）**：托管单包内嵌 SPA 静态资源与 `{ADMIN_PATH}/api/*` 接口，会话 Cookie 的 `Path` 严格收敛于 `{ADMIN_PATH}`，写操作强制执行 `Origin`（缺失时降级校验 `Referer`）对 `Host` 同源与 `X-CSRF-Token` 双重校验，并统一注入防点击劫持与禁索引安全响应头（`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex, nofollow`）。
+- **数据面（`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`）**：仅认 `Authorization: Bearer sk-pilot-...`，忽略一切 Cookie，免疫跨站请求伪造；仅在 `/v1` 子树内局部挂载无凭据（禁止 `allow_credentials(true)`）的 `CorsLayer`，放行浏览器端直连 SDK 的 `OPTIONS` 预检，绝不外溢至管控面。
+- **管控面（`{ADMIN_PATH}/*`，默认 `/console`）**：托管单包内嵌 SPA 静态资源与 `{ADMIN_PATH}/api/*` 接口，会话 Cookie（`pilot_session`）的 `Path` 严格收敛于 `{ADMIN_PATH}`，写操作强制执行 `Origin`（缺失时降级校验 `Referer`）对 `Host` 同源与常量时间 `X-CSRF-Token` 双重校验，并统一注入防点击劫持与禁索引安全响应头（`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex, nofollow`）。
 
 ---
 
@@ -30,9 +30,9 @@ flowchart LR
 
 ```text
 pilot-gate/
-├── AGENTS.md                      # 常驻工程红线与验证命令路由卡
-├── ARCHITECTURE.md                # 本文件：架构鸟瞰图、依赖边界与 ADR
-├── PLANS.md                       # 跨会话垂直切片实施账本与验收勾选表
+├── README.md                      # 生产部署指南、快速上手与运行参数手册
+├── ARCHITECTURE.md                # 本文件：架构鸟瞰图、单表归属、跨层协议契约与 ADR
+├── AGENTS.md                      # 常驻工程红线与确定性验证命令路由卡
 ├── Cargo.toml                     # Rust Edition 2024 单包配置（含 [lints] 反 unwrap/unsafe 门禁）
 ├── build.rs                       # 前端产物变更监控钩子（防 rust-embed 增量编译缓存陈旧资源）
 ├── rust-toolchain.toml            # 固定稳定工具链及 rustfmt/clippy 组件
@@ -40,21 +40,21 @@ pilot-gate/
 ├── Dockerfile / docker-compose.yml # 三阶段 distroless:nonroot (65532) 容器化构建与编排
 ├── .github/workflows/ci.yml       # Linux + Windows 双平台自动化门禁与 Playwright 终验流水线
 ├── .editorconfig / .gitattributes # 跨平台 LF 换行锁（强制 *.sh 纯 LF）与 .gitignore 基线
-├── .env.example                   # 生产态必填与运行态防护环境变量契约示例
+├── .env.example                   # 生产态环境变量契约示例
 ├── scripts/
-│   ├── verify.ps1                 # Windows PowerShell 全栈确定性一键验收门禁脚本
-│   └── verify.sh                  # Linux / macOS POSIX 全栈确定性一键验收门禁脚本
-├── migrations/                    # sqlx 顺序只读 SQLite 迁移脚本（0001 基线 + 0002 增量扩展）
+│   ├── verify.ps1                 # Windows PowerShell 10 步全栈一键验收门禁脚本
+│   └── verify.sh                  # Linux / macOS POSIX 10 步全栈一键验收门禁脚本
+├── migrations/                    # SQLite 表结构唯一真相源（0001 基线 + 0002 缓存折扣与能力扩展）
 ├── src/
 │   ├── main.rs                    # 唯一入口：强类型配置校验、双池建立、后台维护协程、信号监听与优雅停机
 │   ├── app.rs                     # 路由总装（/v1 局部 CORS + /console 严格同源）、RequestId / 安全头与定时小批清理
 │   ├── shared/                    # 零业务反向依赖的深模块底座（严禁建杂糅 utils/）
 │   │   ├── config.rs              # clap CLI + Env 解析、受信任代理 CIDR 与在途并发/日志保留期校验
-│   │   ├── db.rs                  # SQLite 六项 PRAGMA、多读池与单写池封装
+│   │   ├── db.rs                  # SQLite 六项 PRAGMA、多读池与单写池及内嵌迁移封装
 │   │   ├── crypto.rs              # Argon2id、AES-256-GCM、SHA-256 与密钥掩码
-│   │   ├── error.rs               # 对偶前端 L1 的错误信封（含 serverNowMs 时钟校准字段）
+│   │   ├── error.rs               # 对偶前端 L1 的错误信封（含 serverNowMs 时钟校准字段）与 OpenAI 错误映射
 │   │   ├── money.rs               # i64/i128 纳美元向上取整算术、Prompt Caching 折扣分拆与断流兜底估算
-│   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层单次解析 SsrfSafeDnsResolver（零双查 TOCTOU）
+│   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层单次解析 SsrfSafeDnsResolver
 │   │   └── embedded_spa.rs        # rust-embed 托管、双斜杠归一化、全局 __CSP_NONCE__ 注入与防穿越/防吞 404
 │   └── features/                  # 垂直业务切片（内聚领域纯函数 + SQL + Handler）
 │       ├── auth/                  # 邀请码开户、受信任代理真实 IP 限流、会话 Cookie、CSRF 守卫、过期会话小批清理
@@ -63,17 +63,13 @@ pilot-gate/
 │       ├── channels/              # 渠道（含 inject_include_usage 开关）与加密号池、含缓存折扣单价的模型目录、熔断选路
 │       ├── proxy/                 # /v1/models + /chat/completions + /embeddings 转发、Prompt Cache 提取、mock:// 仿真器
 │       └── observability/         # 键集游标日志（含 cached_tokens 与超期小批清理）、Playground 对偶流、1Hz 实时 SSE
-├── tests/                         # 真实 SQLite 并发事务、代理全链路、运行态加固与 Slice 8 集成测试
-├── docs/
-│   ├── spec.md                    # 业务与安全需求规格基线
-│   ├── contracts.md               # 前后端与有状态 Mock 唯一协议契约
-│   └── tech-stack.md              # 技术栈选型与架构取舍表
+├── tests/                         # 真实 SQLite 并发事务、代理全链路、运行态加固与增量迁移集成测试
 └── web/                           # React 19 + Vite 8 (Rolldown) + Tailwind v4 + sunset-paper-ui
     ├── scripts/contrast.py        # 74 组浅/深色 WCAG AA 自动审计脚本
     ├── src/
     │   ├── styles/theme.css       # 落日暖纸静态令牌 + 克制触感动效变量
     │   ├── components/            # ui/ (Radix 原语重绘)、motifs/ (像素落日/进度条/柱图)、shell/
-    │   ├── shared/                # API 请求封装、时钟偏移校准、mock/ (按域模块化的有状态开发 Mock)
+    │   ├── shared/                # API 请求封装、types.ts 契约类型、时钟偏移校准、mock/ (有状态开发 Mock)
     │   └── features/              # showcase / auth / overview / keys / playground / logs / admin
     └── e2e/                       # Playwright + @axe-core/playwright 多主题双视口 6 态终验
 ```
@@ -88,7 +84,7 @@ pilot-gate/
 
 ### SQLite 表单一归属矩阵（Single-Owner Table Mapping）
 
-每张数据库表的 SQL 读写语句**严格归属唯一一个业务切片**；跨切片读取或在同一 `BEGIN IMMEDIATE` 写事务内联动更新（传入 `&mut SqliteConnection`）时，必须调用归属模块在 `mod.rs` 暴露的 `pub(crate)` 窄函数，**严禁跨模块直写对方私有表的 SQL**：
+每张数据库表（完整 DDL 以 [`migrations/`](./migrations) 为唯一真相源）的 SQL 读写语句**严格归属唯一一个业务切片**；跨切片读取或在同一 `BEGIN IMMEDIATE` 写事务内联动更新（传入 `&mut SqliteConnection`）时，必须调用归属模块在 `mod.rs` 暴露的 `pub(crate)` 窄函数，**严禁跨模块直写对方私有表的 SQL**：
 
 | SQLite 表 | 唯一归属切片 | 跨切片暴露的典型 `pub(crate)` 窄契约 |
 |---|---|---|
@@ -105,14 +101,32 @@ pilot-gate/
 
 ---
 
-## 3. 核心架构决策记录（Key Decisions / Mini-ADRs）
+## 3. 核心跨层协议契约（CSP、错误信封与受控 SSE）
+
+前后端 DTO 详细字段以 Rust `src/features/*/http.rs` 与前端 [`web/src/shared/types.ts`](./web/src/shared/types.ts)（JSON 统一 `camelCase`，Vitest 契约测试强校验对齐）为真相源，跨层固定遵守以下四项协议不变量：
+
+1. **严格 Nonce CSP 与 HTML 模板注入**：
+   - 管控面 HTML 每次请求生成 16 字节高熵 Base64 Nonce，下发 `Content-Security-Policy: default-src 'self'; script-src 'nonce-{NONCE}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`。
+   - 渲染时全局重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}` 及全部 `__CSP_NONCE__` 占位符；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
+2. **双平面对偶错误信封**：
+   - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
+   - **数据面（`/v1/*`）**：兼容 OpenAI SDK 标准错误 `{ "error": { "message", "type", "code" } }`，区分 `429 insufficient_quota`（余额或子 Key 配额耗尽）与 `429 rate_limit_exceeded`（RPM 限流带 `Retry-After`）。
+3. **受控 SSE 四帧与心跳看门狗契约**：
+   - `POST {ADMIN_PATH}/api/playground/completions` 按序发送扁平 JSON 帧 `event: meta` → `event: delta` → `event: done`（或异常时 `event: error`）。
+   - `GET {ADMIN_PATH}/api/admin/live/sse` 首包发 `event: meta`（含最近 30s 桶快照与最近脱敏事件），随后推送 `event: tick` / `event: request`，每 `15s` 发送 `: ping\n\n` 心跳（前端配 `37.5s` 看门狗自动重连），优雅停机时发 `event: done` 闭合。
+4. **前端流式控制台护栏**：
+   - `[data-skeleton]` 仅在首次无缓存（`data === undefined && isPending`）时出现，后台轮询与局部报错绝不闪回骨架屏；浮层将 `open` 与实体快照分离以保障 `200ms` 退场动画不闪空。
+
+---
+
+## 4. 核心架构决策记录（Key Decisions / Mini-ADRs）
 
 > **警告后续维护者与 AI 智能体**：以下设计均为权衡后的刻意决策，**严禁按通用套路“顺手重构”回常规做法**。
 
 | 编号 | 决策结论 | 为什么刻意这么做（拒绝的替代方案及原因） |
 |---|---|---|
-| **ADR-01** | **Vite 8 单包同步构建（`rolldownOptions.output.codeSplitting: false`），禁路由懒加载** | 后端执行无 `'self'` 的严格 `script-src 'nonce-{random}'` CSP；ES 动态 `import("./chunk.js")` 无法自动继承入口脚本 nonce 会被浏览器直接拦截，且总包 `< 1MB` 的工具面板同步直引可换取切页 `0ms` 零骨架闪烁。 |
-| **ADR-02** | **准入余额预检 + 流结束后原子实扣（不做 `max_tokens` 预冻结）** | 大多数 OpenAI 兼容客户端不传 `max_tokens`，若按模型上下文上限（128k+）预冻结会导致小余额正常请求被误拒；改为准入核验余额 `> 0`，流结束后毫秒级扣减，若单次轻微穿透至 `<= 0` 则立即阻断后续新请求。 |
+| **ADR-01** | **Vite 8 单包同步构建（`rolldownOptions.output.codeSplitting: false`），禁路由懒加载** | 后端执行无 `'self'` 的严格 `script-src 'nonce-{random}'` CSP；ES 动态 `import("./chunk.js")` 无法自动继承入口脚本 nonce 会被浏览器直接拦截，且总包约 `1 MB`（gzip `~331 kB`）的工具面板同步直引可换取切页 `0ms` 零骨架闪烁。 |
+| **ADR-02** | **准入余额预检 + 在途并发软水位线 + 流结束后原子实扣** | 大多数 OpenAI 兼容客户端不传 `max_tokens`，若按模型上下文上限预冻结会导致小余额正常请求被误拒；改为首路在途核验余额 `> 0`、多并发叠加软水位预留防微额并发透支，流结束后毫秒级原子扣减并在事务提交后由 RAII 释放并发槽位。 |
 | **ADR-03** | **仅在流式首包（TTFT）刷出前执行跨 Key / 跨渠道自动故障切换** | 一旦已向客户端发出 HTTP `200 text/event-stream` 及部分 chunk，中途静默拼接另一模型的上下文会产生语义错乱的数据损坏；首包后中断统一闭合流并按已吐出内容估算结算。 |
 | **ADR-04** | **SQLite 物理拆分为多连接只读池 + `max_connections(1)` 单写池（`BEGIN IMMEDIATE`）** | 即便开启 WAL，SQLite 同一时刻也只有一个写者；默认的 `DEFERRED` 事务先读后写升级锁时会绕过 `busy_timeout` 瞬抛 `SQLITE_BUSY`。应用层单写池排队 + 事务外完成网络/加密计算可彻底消灭锁库。 |
 | **ADR-05** | **`shadcn/ui` 显式锁定 `--base radix` 而非 2026 默认 Base UI** | 本项目锁定的 L3 视觉系统 `sunset-paper-ui` 提供的精确组件重绘配方基于 Radix `asChild` 与 `data-[state=*]` 选择器；锁定 `--base radix` 可实现零漂移原样落地。 |

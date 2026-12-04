@@ -633,7 +633,7 @@ struct PlaygroundErrorFramePayload {
 }
 
 /// Converts internal `PlaygroundStreamEvent` enum variants into flat SSE `(event_name, json_data)`
-/// frames strictly aligned with `docs/contracts.md` Section 4 & `web/src/shared/types.ts`.
+/// frames strictly aligned with `ARCHITECTURE.md` Section 3 & `web/src/shared/types.ts`.
 pub(super) fn encode_playground_sse_frame(ev: PlaygroundStreamEvent) -> (&'static str, String) {
     match ev {
         PlaygroundStreamEvent::Meta {

@@ -2,13 +2,12 @@
 
 **Pilot Gate (`pilot-gate`)**：单二进制全栈内嵌（Rust Edition 2024 + React 19）的轻量化 OpenAI 兼容 LLM 网关与多租户虚拟子 Key（`sk-pilot-...`）分发自服务平台。
 
-## 1. 必读文档路由（按需加载，勿全量盲读）
+## 1. 必读真相源路由（按需加载，勿全量盲读）
 
-- **当前实施进度与垂直切片清单**：[`PLANS.md`](./PLANS.md)（每次开工前先看当前 Slice，每完成一个 Slice 立即勾选）
-- **模块拓扑、数据流与架构决策（ADR）**：[`ARCHITECTURE.md`](./ARCHITECTURE.md)（新增/调整模块边界前必读并同步更新）
-- **业务与安全需求基线**：[`docs/spec.md`](./docs/spec.md)
-- **全栈协议与表结构契约**：[`docs/contracts.md`](./docs/contracts.md)
-- **技术栈版本与 2026 避坑表**：[`docs/tech-stack.md`](./docs/tech-stack.md)
+- **模块拓扑、单表归属矩阵、跨层协议与架构决策（ADR）**：[`ARCHITECTURE.md`](./ARCHITECTURE.md)（新增/调整模块边界或协议前必读并同步更新）
+- **生产部署、运行参数与使用手册**：[`README.md`](./README.md)
+- **数据库 Schema 唯一真相源**：[`migrations/`](./migrations)
+- **前后端 DTO 契约真相源**：`src/features/*/http.rs` 与 [`web/src/shared/types.ts`](./web/src/shared/types.ts)
 
 ## 2. 工程分层与质量基线
 
@@ -24,7 +23,7 @@
 ## 3. 确定性验证命令
 
 ```powershell
-# 一键全栈门禁（Slice 0 落地后作为统一收口入口）
+# 一键全栈门禁（Windows PowerShell；Linux/macOS 使用 bash scripts/verify.sh）
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
 # 分项快速验证
@@ -41,7 +40,7 @@ npm --prefix web exec playwright test                     # 双主题 × 双视�
 
 1. **定点整数向上取整计费**：一切金额以 `i64` 纳美元（`1 USD = 1_000_000_000`）存储；单次消耗按 `i128` 算术 `ceil(tokens * price_per_1m / 1_000_000)` 向上取整（付费模型至少扣 `1 nano-USD`），严禁使用 `f64` 计算余额。
 2. **SQLite 多读单写与零慢 I/O 事务**：强制开启 `WAL + busy_timeout(5000) + synchronous(NORMAL) + foreign_keys(ON)`；读走 `query_only=ON` 多连接池，写走 `max_connections(1)` 单写池 + `BEGIN IMMEDIATE`；**严禁在开启事务期间发起上游 HTTP 请求或执行 Argon2 哈希**。
-3. **严格 CSP Nonce 单包内嵌契约**：控制台默认挂载于 `/console`（可配），使用 Vite 8 `rolldownOptions.output.inlineDynamicImports: true` 保持单 JS/CSS 产物，响应头强制纯 `script-src 'nonce-{random}'`（**严禁加 `'self'` 或使用路由懒加载拆包**），并对 HTML 中全部 `__CSP_NONCE__` 全量替换。
+3. **严格 CSP Nonce 单包内嵌契约**：控制台默认挂载于 `/console`（可配），使用 Vite 8 `rolldownOptions.output.codeSplitting: false` 保持单 JS/CSS 产物，响应头强制纯 `script-src 'nonce-{random}'`（**严禁加 `'self'` 或使用路由懒加载拆包**），并对 HTML 中全部 `__CSP_NONCE__` 全量替换。
 4. **密钥与隐私零泄露**：下游子 Key 明文仅在 `201 Created` 返回一次，落库仅存 `SHA-256` 与掩码；上游真实 Key 必须经 `AES-256-GCM` 加密落库且接口全程脱敏；调用日志仅存元数据，**严禁落库用户 Prompt 与补全正文**。
 5. **默认安全闭合（Fail-closed & SSRF）**：生产态缺 `PILOT_MASTER_KEY` 或初始管理员凭证必须立即报错退出；上游 `base_url` 默认拦截回环、私有网段与 `169.254.169.254`（仅 `--allow-private-upstream` 放行局域网，`mock://` 仅限 `--dev` 或测试态）。
 6. **编译器反偷懒护栏**：Rust 生产代码禁止 `unsafe` 与裸 `.unwrap()` / `.expect()`（必须走 `?` 与结构化 `ApiError`）；TypeScript 开启 `strict` 与 `noUncheckedIndexedAccess`，零 `any`、零 `dangerouslySetInnerHTML`。

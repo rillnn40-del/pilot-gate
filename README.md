@@ -1,107 +1,132 @@
 # Pilot Gate (`pilot-gate`)
 
-**单二进制全栈内嵌（Rust Edition 2024 + React 19）的轻量化 OpenAI 兼容 LLM 网关与多租户虚拟子 Key（`sk-pilot-...`）分发自服务平台。**
+**单二进制零外部依赖的轻量化 OpenAI 兼容 LLM 网关与多租户虚拟子 Key（`sk-pilot-...`）自服务平台。**
 
-Pilot Gate 将高性能数据面代理（`/v1/*`）与严格安全隔离的租户/管理员控制台（默认 `/console`）收敛进单一可执行文件与单机 SQLite 数据库中，无需外部 Redis、PostgreSQL 或 Nginx 静态托管即可开箱运行。
-
----
-
-## 核心特性（Core Highlights）
-
-- **单二进制零依赖交付**：基于 `rust-embed` 内嵌 Vite 8（Rolldown）单包前端资源，纯 Rust `rustls`（`ring`）TLS 栈实现零 OpenSSL 动态库依赖，可直接放入 `distroless:nonroot` 容器运行。
-- **定点整数向上取整账本（Zero-Float Billing）**：全链路金额以 `i64` 纳美元（`1 USD = 1_000_000_000 nano-USD`）存储，单次计费按 `i128` 算术 `ceil(tokens * price_per_1m / 1_000_000)` 向上取整（付费模型最低扣 `1 nano-USD`），彻底杜绝 `f64` 精度漂移与 `1-Token` 零费率白嫖漏洞。
-- **Prompt Caching 命中折扣计费与多端点兼容**：自动识别上游返回的缓存命中指标（兼容 OpenAI `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens` 与聚合网关 `cache_read_input_tokens`），将未命中与缓存命中输入拆分后独立向上取整计价，杜绝重复扣费；原生支持 **`POST /v1/embeddings`** 向量化转发与计费，并提供渠道级 **`injectIncludeUsage`** 兼容开关（非标上游拒收 `stream_options` 时可按渠道关闭并自动回落 UTF-8 字节数估算计费）。
-- **在途并发闸门与软水位防透支（In-Flight Guard）**：内存态 `UserInFlightLimiter` 同时守护单租户最大并发流上限与在途余额/子 Key 配额软水位预留，保留小余额单发可用性的同时阻断恶意并发长流透支。
-- **SQLite 多读单写双池与零慢 I/O 事务**：自动启用 `WAL + busy_timeout(5000) + synchronous(NORMAL) + foreign_keys(ON)`；读请求走 `query_only=ON` 多连接池，写事务走 `max_connections(1)` 单写池 + `< 5ms` `BEGIN IMMEDIATE`，网络转发与 Argon2id 哈希严格隔离在事务锁之外。
-- **高可用号池与首包前故障切换（Pre-TTFT Failover）**：支持多渠道优先级分层、加权轮询（SWRR）与多上游 API Key 号池轮转；首包（TTFT）刷出前遇到 `429 / 5xx` 或连接超时自动跨号池/跨渠道重试并标记指数退避冷却。
-- **双平面物理隔离与连接层防 SSRF**：
-  - **数据面（`/v1/*`）**：仅认 `Authorization: Bearer sk-pilot-...`，忽略一切 Cookie，独立挂载浏览器 SDK 友好的无凭证 CORS。
-  - **管控面（`/console/*`）**：强制每请求随机 `script-src 'nonce-{random}'` 严格 CSP、`Path=/console` `HttpOnly` 会话 Cookie、写操作同源 `Origin == Host` + 常量时间 `X-CSRF-Token` 双重校验。
-  - **出站防重绑定**：内置 `SsrfSafeDnsResolver` 在每次新建 TCP 连接时拦截回环、私有网段与云元数据（`169.254.169.254` 永久封死），同时复用 HTTP Keep-Alive 热连接消除每请求重复 DNS 查询税。
+Pilot Gate 将 OpenAI 兼容推理代理平面（`/v1/*`）与多租户/管理员控制台（默认 `/console`）内嵌进同一个纯静态 Rust 可执行文件与本地 SQLite 数据库中——**无需部署 Redis、PostgreSQL、Node.js 或独立静态文件服务器**，拷入单个二进制或启动单个容器即可运行。
 
 ---
 
-## 明确边界声明（Explicit Non-Goals）
+## 功能速览与设计边界
 
-为保持深模块的高可靠性与可维护性，Pilot Gate **刻意不做**以下事情：
+### 核心能力
+- **标准 OpenAI 数据面与高可用号池**：支持 `GET /v1/models`、`POST /v1/chat/completions`（流式 SSE / 非流式）与 `POST /v1/embeddings`。支持多上游渠道按「优先级分层 → 加权轮询 → 多 Key 号池轮转」选路，首包（TTFT）发出前遇 `429 / 5xx` 或连接超时自动跨 Key / 跨渠道切换并执行退避冷却。
+- **零浮点误差纳美元账本与缓存折扣**：金额全链路采用 `i64` 纳美元（`1 USD = 1,000,000,000 nano-USD`）与 `i128` 向上取整计费；自动识别 OpenAI / DeepSeek / 聚合网关的 Prompt Caching 缓存命中 Token 并按折扣单价拆分结算；对不返回流式 `usage` 的非标上游支持按渠道关闭 `include_usage` 注入并自动回退字节估算。
+- **多租户自服务与虚拟子 Key 治理**：凭一次性邀请码开户、凭面额兑换码充值；租户可自助签发多把 `sk-pilot-...` 子 Key（明文仅创建时展示一次，落库仅存 `SHA-256`），独立控制额度上限、每分钟请求数（RPM）、可用模型白名单与过期时间，内置在线流式调试台（Playground）。
+- **默认安全闭合（Fail-closed）**：上游真实 API Key 经 `AES-256-GCM` 加密落库且接口全程脱敏；数据面与管控面物理隔离（管控面强制每请求随机 Nonce CSP、`HttpOnly` Cookie 与双重 CSRF 校验）；出站连接内置防 DNS 重绑定的私网与云元数据（`169.254.169.254`）拦截。
 
-1. **不做跨厂商有损 AST 协议互转巨无霸**：数据面专注标准 OpenAI 兼容协议（`/v1/models`、`/v1/chat/completions` 与 `/v1/embeddings`），不内置 Anthropic `/v1/messages` 或 Google Gemini 原生格式与 OpenAI 流式协议之间的复杂有损翻译。
-2. **绝不落盘用户 Prompt 与补全正文**：`usage_logs` 表与管理端 1Hz 实时监控流仅记录脱敏元数据（耗时、TTFT、Token 数、纳美元扣费与状态码），在数据库 Schema 层面杜绝隐私内容泄露；后台维护协程仅按保留期小批清理过期 `sessions` 与超期 `usage_logs`，**永久保留 `wallet_ledger` 财务流水链**。
-3. **不绑定重型商业支付网关**：租户额度充值通过管理员签发一次性兑换码（`RDM-XXXX-XXXX`）或后台调额闭环，保持私有化与团队内部署零合规包袱。
+### 刻意不做（Non-Goals）
+1. **不做跨厂商有损协议互转**：专注标准 OpenAI 兼容协议转发，不内置 Anthropic `/v1/messages` 或 Gemini 原生格式的有损 AST 互转。
+2. **绝不落盘对话正文**：调用日志与 1Hz 实时流量监控仅记录耗时、TTFT、Token 数、扣费金额与状态码，Schema 层物理杜绝记录用户 Prompt 与模型回复内容。
+3. **不绑外部支付网关**：通过管理员批量签发一次性兑换码（`RDM-XXXX-XXXX`）或后台手动调额闭环，零第三方支付合规包袱。
 
 ---
 
-## 1 分钟快速体验（Quick Start）
+## 生产部署指南
 
-### 方式一：本地开发演示模式（`--dev`）
+根据基础设施习惯任选以下一种部署方式，随后挂载反向代理开启 HTTPS 即可投入生产。
 
-无需配置环境变量，自动使用内置开发密钥并在本地 SQLite 幂等播种演示管理员、租户账号、邀请码与 `mock://` 确定性仿真渠道：
+### 方式一：单文件二进制 + `systemd`（最轻量推荐）
+
+`pilot-gate` 采用纯 Rust `rustls` 与 `rust-embed` 编译，产出的单个可执行文件内含全部前端静态资源且无 OpenSSL 动态库依赖，适合直接部署在任意 Linux 云主机上。
+
+**1. 准备二进制与配置环境文件**
+
+从 GitHub Actions 构建产物获取（或参考文末「从源码构建」在构建机编译出）`pilot-gate` 二进制：
 
 ```bash
-# 1. 构建前端单包资源并编译内嵌二进制
-npm --prefix web ci && npm --prefix web run build
-cargo run --bin pilot-gate --features embed-assets -- --dev
+sudo install -m 0755 ./pilot-gate /usr/local/bin/pilot-gate
+sudo mkdir -p /etc/pilot-gate /var/lib/pilot-gate
+
+# 生成 32 字节主密钥并写入权限受限的环境变量文件
+sudo tee /etc/pilot-gate/pilot-gate.env >/dev/null <<EOF
+PILOT_MASTER_KEY=$(openssl rand -base64 32)
+PILOT_ADMIN_EMAIL=admin@your-domain.example
+PILOT_ADMIN_PASSWORD=ReplaceWithStrongPassword#2026
+PILOT_BIND_ADDR=127.0.0.1:8080
+PILOT_DATABASE_URL=sqlite:///var/lib/pilot-gate/pilot-gate.db?mode=rwc
+PILOT_TRUSTED_PROXIES=127.0.0.1/8,::1
+PILOT_LOG_FORMAT=json
+EOF
+sudo chmod 600 /etc/pilot-gate/pilot-gate.env
 ```
 
-启动后访问 `http://127.0.0.1:8080/console/`：
-- 演示管理员：`admin@pilot.local` / `pilot-admin-dev`
-- 演示租户：`demo@pilot.local` / `pilot-user-dev`
-
-### 方式二：Docker Compose 生产级一键启动
+**2. 配置 `systemd` 守护服务并启动**
 
 ```bash
+sudo tee /etc/systemd/system/pilot-gate.service >/dev/null <<'EOF'
+[Unit]
+Description=Pilot Gate OpenAI-Compatible LLM Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pilot-gate
+WorkingDirectory=/var/lib/pilot-gate
+EnvironmentFile=/etc/pilot-gate/pilot-gate.env
+ExecStart=/usr/local/bin/pilot-gate
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now pilot-gate
+```
+
+> **安全建议**：`PILOT_ADMIN_EMAIL` 与 `PILOT_ADMIN_PASSWORD` 仅在首次建库尚无管理员时用于引导初始化。确认首次登录成功后，可从 `/etc/pilot-gate/pilot-gate.env` 中删除这两行明文引导凭证（**切勿删除或更改 `PILOT_MASTER_KEY`**，否则已加密落库的上游渠道密钥将无法解密）。
+
+---
+
+### 方式二：Docker Compose 容器化部署
+
+仓库内置三阶段构建 [Dockerfile](./Dockerfile)（运行阶段采用无 Shell 的 `gcr.io/distroless/cc-debian12:nonroot` 最小镜像，UID `65532`）与 [docker-compose.yml](./docker-compose.yml)。
+
+```bash
+# 1. 复制环境变量模板
 cp .env.example .env
-# 编辑 .env，填入 `openssl rand -base64 32` 生成的 PILOT_MASTER_KEY 及管理员强口令
+
+# 2. 编辑 .env，填入 openssl rand -base64 32 生成的 PILOT_MASTER_KEY 与初始管理员强口令
+#    （默认仅绑定宿主机 127.0.0.1:8080 供反代转发，数据持久化在 Docker 命名卷 pilot_data）
+
+# 3. 构建并后台启动
 docker compose up -d --build
 ```
 
-### 方式三：从源码构建生产单二进制
+查看运行日志与健康状态：
 
 ```bash
-# 1. 构建单包前端产物
-npm --prefix web ci
-npm --prefix web run build
-
-# 2. 编译内嵌静态资源的 Release 单文件可执行程序
-cargo build --release --locked --bin pilot-gate --features embed-assets
-
-# 3. 注入生产密钥启动（Fail-closed：缺密钥或弱口令将立即报错拒绝监听）
-export PILOT_MASTER_KEY="$(openssl rand -base64 32)"
-export PILOT_ADMIN_EMAIL="admin@your-org.example"
-export PILOT_ADMIN_PASSWORD="ReplaceWithStrongUniquePassword#2026"
-./target/release/pilot-gate --bind-addr 127.0.0.1:8080
+docker compose logs -f pilot-gate
+curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 ---
 
-## 环境变量与 CLI 参数速查表
+### 配套 HTTPS 反向代理（Caddy / Nginx）
 
-生产模式（未传 `--dev`）默认执行 **Fail-closed** 强校验：缺失主密钥、熵不足或初始无管理员时缺少引导凭证均会立即退出。
+生产环境强烈建议通过反向代理终结 TLS，并**务必关闭代理响应缓冲**以确保 `/v1/*` 与在线调试台的 SSE 流式输出零攒包实时透传。
 
-| 环境变量 | CLI 参数 | 默认值 | 说明 |
-|---|---|---|---|
-| `PILOT_MASTER_KEY` | `--master-key` | *生产必填* | 至少 32 字节高熵密钥（Base64 / Hex），用于上游 API Key 的 `AES-256-GCM` 落库加密 |
-| `PILOT_ADMIN_EMAIL` | `--admin-email` | *首启必填* | 首次生产启动引导创建的初始管理员邮箱 |
-| `PILOT_ADMIN_PASSWORD` | `--admin-password` | *首启必填* | 初始管理员口令（生产态要求至少 8 位且拒绝常见弱口令） |
-| `PILOT_BIND_ADDR` | `--bind-addr` | `127.0.0.1:8080` | HTTP 监听地址（容器内默认为 `0.0.0.0:8080`） |
-| `PILOT_DATABASE_URL` | `--database-url` | `sqlite://pilot-gate.db?mode=rwc` | SQLite 数据库连接串 |
-| `PILOT_ADMIN_PATH` | `--admin-path` | `/console` | 管控台挂载子路径（匹配 `/[a-zA-Z0-9_-]+`，禁 `/v1`、`/healthz`） |
-| `PILOT_COOKIE_SECURE` | `--cookie-secure` | 生产 `true` / 开发 `false` | 会话 Cookie 是否附加 `Secure` 属性 |
-| `PILOT_ALLOW_PRIVATE_UPSTREAM` | `--allow-private-upstream` | `false` | 是否允许连接局域网/回环上游（如内网 vLLM/Ollama；`169.254.169.254` 始终封禁） |
-| `PILOT_TRUSTED_PROXIES` | `--trusted-proxies` | 空（直连不信转发头） | 逗号分隔的可信反代 IP/CIDR 白名单（如 `127.0.0.1/8,10.0.0.0/8`），命中时按右起首个非可信 IP 提取真实客户端地址 |
-| `PILOT_MAX_USER_INFLIGHT` | `--max-user-inflight` | `16` | 单租户最大并发在途推理请求数（合法区间 `1..=1024`） |
-| `PILOT_INFLIGHT_RESERVE_NANO_USD` | `--inflight-reserve-nano-usd` | `10000000`（`\$0.01`） | 每路并发在途流软水位预留额（`0..=1_000_000_000_000` nano-USD；单发无并发时退化为 `> 0`） |
-| `PILOT_LOG_RETENTION_DAYS` | `--log-retention-days` | `30` | `usage_logs` 保留天数（`0..=3650`，`0` 表示永久保留；`wallet_ledger` 永不清理） |
-| `PILOT_DIST_DIR` | `--dist-dir` | 空（用内嵌产物） | 可选覆盖静态前端产物目录 |
-| `PILOT_LOG_FORMAT` | — | `compact` | 日志输出格式，设为 `json` 输出结构化 JSON 日志 |
+#### Caddy（推荐，自动签发 HTTPS 且默认适配流式刷新）
 
----
+```caddyfile
+llm.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+        transport http {
+            read_timeout 300s
+        }
+    }
+}
+```
 
-## 生产反向代理配置示例（SSE 流式透传 + 真实客户端 IP）
-
-部署在 Nginx 或 Caddy 后方时，请务必**关闭代理响应缓冲**以保障 SSE 逐字低延迟透传，并配合 `--trusted-proxies 127.0.0.1/8,::1` 让登录/注册限流器精准识别真实客户端 IP（防左侧 `X-Forwarded-For` 伪造）。
-
-### Nginx 示例
+#### Nginx
 
 ```nginx
 server {
@@ -119,7 +144,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Connection "";
 
-        # 关键：禁用代理缓冲，确保 /v1/* 与调试台 SSE 首包零攒包透传
+        # 关键：关闭代理缓冲，保证 SSE 逐字实时流式返回
         proxy_buffering off;
         proxy_cache off;
         proxy_read_timeout 300s;
@@ -127,49 +152,165 @@ server {
 }
 ```
 
-### Caddy 示例
+> **真实客户端 IP 限流配置**：
+> - 若 Caddy / Nginx 运行在宿主机并通过 `127.0.0.1:8080` 转发，设置 `PILOT_TRUSTED_PROXIES=127.0.0.1/8,::1`。
+> - 若反向代理运行在另一 Docker 容器内通过容器网桥转发，将 `PILOT_TRUSTED_PROXIES` 设为对应 Docker 网段（如 `172.16.0.0/12`）。未配置时网关默认忽略一切转发头以防伪造绕过限流。
 
-```caddyfile
-llm.example.com {
-    reverse_proxy 127.0.0.1:8080 {
-        flush_interval -1
-        transport http {
-            read_timeout 300s
-        }
-    }
-}
-```
+---
 
-对应启动参数示例：
+### 运维常见注意事项
+
+1. **纯 HTTP 局域网测试无法保持登录？**
+   生产模式默认开启 `PILOT_COOKIE_SECURE=true`，浏览器仅在 `https://` 或本机 `http://localhost` 下保存会话 Cookie。若在内网临时通过纯 HTTP IP（如 `http://192.168.1.10:8080/console/`）直连调试，需设 `PILOT_COOKIE_SECURE=false`。
+2. **连接本机或内网推理服务（Ollama / vLLM）被拦截？**
+   网关默认拦截回环与私有网段防 SSRF。如需转发至内网推理节点，请显式开启 `PILOT_ALLOW_PRIVATE_UPSTREAM=true`（云元数据地址 `169.254.169.254` 仍永久封死）。
+3. **健康检查与平滑重启**：
+   探针地址为 `GET /healthz`（正常返回 `200 OK`；收到 `SIGTERM` 排空在途流期间立即返回 `503 Service Unavailable`，便于负载均衡摘流）。
+4. **SQLite 在线备份**：
+   数据库运行于 `WAL` 模式，切勿在写入期间仅复制单个 `.db` 文件而遗漏 `-wal` 日志。推荐使用在线快照命令：
+   ```bash
+   sqlite3 /var/lib/pilot-gate/pilot-gate.db "VACUUM INTO '/backup/pilot-gate-$(date +%F).db';"
+   ```
+
+---
+
+## 快速上手：3 步跑通第一条请求
+
+### 第 1 步：管理员登录控制台配置上游与定价
+浏览器访问 `https://llm.example.com/console/`（或本地 `http://localhost:8080/console/`）使用管理员账号登录：
+1. **上游渠道与号池**：新建上游渠道（如 `https://api.openai.com` 或 `https://api.deepseek.com`），填入一把或多把上游 API Key，配置模型映射（留空 `{}` 表示同名透传）。
+2. **模型定价目录**：添加对外开放的逻辑模型 ID（如 `gpt-4o-mini`、`text-embedding-3-small`）及每百万 Token 输入 / 可选缓存命中输入 / 输出美元单价。
+3. **租户与券码治理**：按需签发一次性注册**邀请码**与充值**兑换码**（`RDM-XXXX-XXXX`），或直接为账户调额。
+
+### 第 2 步：核销额度并签发虚拟子 Key
+在控制台「总览与钱包」输入兑换码充值（或管理员直接调额）后，进入「**我的 API Keys**」点击新建，复制仅展示一次的 `sk-pilot-...` 子 Key（也可直接在左侧「在线调试台」选 Key 流式试跑）。
+
+### 第 3 步：使用标准 OpenAI 协议或官方 SDK 调用
+
+**cURL 流式对话（`POST /v1/chat/completions`）**
 
 ```bash
-pilot-gate --bind-addr 127.0.0.1:8080 --trusted-proxies "127.0.0.1/8,::1"
+curl https://llm.example.com/v1/chat/completions \
+  -H "Authorization: Bearer sk-pilot-your-subkey" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4o-mini",
+    "stream": true,
+    "messages": [{"role": "user", "content": "用一句话介绍 Rust 所有权机制"}]
+  }'
+```
+
+**cURL 文本向量化（`POST /v1/embeddings`）**
+
+```bash
+curl https://llm.example.com/v1/embeddings \
+  -H "Authorization: Bearer sk-pilot-your-subkey" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "text-embedding-3-small",
+    "input": "Pilot Gate single-binary LLM gateway"
+  }'
+```
+
+**Python 官方 `openai` SDK 零改代码接入**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://llm.example.com/v1",
+    api_key="sk-pilot-your-subkey",
+)
+
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(resp.choices[0].message.content)
 ```
 
 ---
 
-## 确定性质量门禁与开发者文档
+## 配置参数速查表
 
-仓库内置 10 步全栈一键验收脚本（覆盖 74 组双主题 WCAG AA 对比度、TypeScript `strict`、`oxlint`、Vitest 有状态 Mock 单测、Vite 单包构建与 `__CSP_NONCE__` 审计、`rustfmt`、`clippy -D warnings`、内嵌资源编译与全量 SQLite/代理集成测试）：
+所有参数均同时支持环境变量与同名 CLI 选项（`--dev` 本地演示模式除外，生产环境严禁传 `--dev`）：
+
+### 核心安全与基础监听
+
+| 环境变量 | CLI 参数 | 默认值 | 说明 |
+|---|---|---|---|
+| `PILOT_MASTER_KEY` | `--master-key` | *生产必填* | 至少 32 字节随机密钥（Base64 / Hex），用于加密落库的上游 API Key |
+| `PILOT_ADMIN_EMAIL` | `--admin-email` | *首启建库必填* | 首次初始化创建的管理员邮箱（库内已有管理员后可省略） |
+| `PILOT_ADMIN_PASSWORD` | `--admin-password` | *首启建库必填* | 初始管理员口令（生产态至少 8 位且拦截常见弱口令） |
+| `PILOT_BIND_ADDR` | `--bind-addr` | `127.0.0.1:8080` | HTTP 监听地址（Docker 容器内默认为 `0.0.0.0:8080`） |
+| `PILOT_DATABASE_URL` | `--database-url` | `sqlite://pilot-gate.db?mode=rwc` | SQLite 数据库文件路径连接串 |
+| `PILOT_ADMIN_PATH` | `--admin-path` | `/console` | 管控台挂载子路径（匹配 `/[a-zA-Z0-9_-]+`，禁 `/v1`、`/healthz`） |
+| `PILOT_COOKIE_SECURE` | `--cookie-secure` | 生产 `true` / `--dev` `false` | 会话 Cookie 是否带 `Secure` 标志 |
+
+### 网络边界、并发水位与运维治理
+
+| 环境变量 | CLI 参数 | 默认值 | 说明 |
+|---|---|---|---|
+| `PILOT_TRUSTED_PROXIES` | `--trusted-proxies` | 空（忽略转发头） | 逗号分隔的可信反代 IP/CIDR 白名单，右起剥离可信跳点提取真实客户端 IP |
+| `PILOT_ALLOW_PRIVATE_UPSTREAM` | `--allow-private-upstream` | `false` | 是否允许转发至私网/回环上游（如内网 Ollama/vLLM；`169.254.169.254` 始终封禁） |
+| `PILOT_MAX_USER_INFLIGHT` | `--max-user-inflight` | `16` | 单租户最大并发在途请求数（`1..=1024`） |
+| `PILOT_INFLIGHT_RESERVE_NANO_USD` | `--inflight-reserve-nano-usd` | `10000000`（`$0.01`） | 多并发在途流每路软水位预留额（`0..=1_000_000_000_000` nano-USD） |
+| `PILOT_LOG_RETENTION_DAYS` | `--log-retention-days` | `30` | `usage_logs` 保留天数（`0..=3650`，`0` 永久保留；`wallet_ledger` 永不清理） |
+| `PILOT_DIST_DIR` | `--dist-dir` | 空（用内嵌资源） | 可选覆盖静态前端目录路径 |
+| `PILOT_LOG_FORMAT` | — | `compact` | 设为 `json` 输出结构化 JSON 日志（配合 `RUST_LOG` 控制日志级别） |
+
+---
+
+## 从源码构建与本地开发
+
+### 1. 编译生产单文件二进制
+
+前置环境：**Node.js 22+** 与 **Rust 1.94+**（仓库 `rust-toolchain.toml` 固定 CI/容器工具链为 `1.100.0`）。
 
 ```bash
-# Linux / macOS / Git Bash
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release --locked --bin pilot-gate --features embed-assets
+# 产物路径：target/release/pilot-gate（Windows 为 pilot-gate.exe）
+```
+
+### 2. 本地 `--dev` 演示模式与前端热更新
+
+无需配置任何密钥或真实上游，加 `--dev` 即可自动播种演示账号、邀请码、兑换码与进程内 `mock://` 确定性流式仿真上游：
+
+```bash
+# 全栈内嵌演示模式（访问 http://127.0.0.1:8080/console/）
+npm --prefix web ci && npm --prefix web run build
+cargo run --bin pilot-gate --features embed-assets -- --dev
+```
+
+- 演示管理员：`admin@pilot.local` / `pilot-admin-dev`
+- 演示普通租户：`demo@pilot.local` / `pilot-user-dev`
+
+若单独调整前端界面，可直接启动内置有状态 Mock API 的 Vite 开发服务器（无需启动 Rust 后端）：
+
+```bash
+npm --prefix web run dev
+# 访问 http://localhost:5173/console/
+# 视觉陈列页：http://localhost:5173/console/__showcase
+# 6 类状态快速预览：任意路由追加 ?__mock=empty | filtered-empty | dense | degraded | offline | session-expired
+```
+
+### 3. 一键全栈质量门禁与工程文档
+
+```bash
+# Linux / macOS / Git Bash 10 步全栈门禁
 bash scripts/verify.sh
 
-# Windows PowerShell
+# Windows PowerShell 10 步全栈门禁
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
-# 真实浏览器 Playwright 双主题 × 双视口 + Axe 无障碍终验
+# Playwright 双主题 × 宽窄双视口 + Axe 无障碍 E2E 终验
 npm --prefix web exec playwright test
 ```
 
-### 架构与契约文档导航
-
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — 双平面拓扑、模块边界、SQLite 单表唯一归属矩阵与核心 ADR
-- [docs/spec.md](./docs/spec.md) — 业务、计费、安全与五层控制台规格基线
-- [docs/contracts.md](./docs/contracts.md) — 全栈 REST / SSE 协议与 SQLite 表结构契约
-- [docs/tech-stack.md](./docs/tech-stack.md) — 技术栈版本与关键工程取舍说明
-- [web/README.md](./web/README.md) — 前端控制台开发、有状态 Mock 6 态预览与 E2E 指南
+- 系统架构、模块边界与核心 ADR：[ARCHITECTURE.md](./ARCHITECTURE.md)
+- 维护者与智能体工程红线：[AGENTS.md](./AGENTS.md)
 
 ---
 

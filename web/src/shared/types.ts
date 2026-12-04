@@ -1,5 +1,5 @@
 /**
- * Pilot Gate 全栈契约类型定义（严格对齐 docs/contracts.md，JSON 统一 camelCase）。
+ * Pilot Gate 全栈契约类型定义（严格对齐后端 HTTP/SSE DTO 与 ARCHITECTURE.md，JSON 统一 camelCase）。
  * shared 层严禁反向引用 features/*。
  */
 

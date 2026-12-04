@@ -26,7 +26,7 @@ import {
 } from "./state.ts";
 
 /**
- * SSRF 上游 URL 校验（对齐 docs/contracts.md 第 4 节与 AGENTS.md 硬不变量 #5）：
+ * SSRF 上游 URL 校验（对齐 ARCHITECTURE.md 与 AGENTS.md 硬不变量 #5）：
  * 仅允许 http/https 公网域名与开发测试态 mock://，拦截回环、RFC1918 私网与链路本地元数据地址。
  */
 export function validateUpstreamUrl(

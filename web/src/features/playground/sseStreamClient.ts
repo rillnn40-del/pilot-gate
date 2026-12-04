@@ -42,7 +42,7 @@ import {
   transitionRunState,
 } from "./playgroundModel";
 
-const SSE_WATCHDOG_MS = 37_500; // 2.5 × 15s 心跳看门狗（对齐 docs/contracts.md 第 5 节）
+const SSE_WATCHDOG_MS = 37_500; // 2.5 × 15s 心跳看门狗（对齐 ARCHITECTURE.md 第 3 节）
 const STORE_CHANGE_EVENT = "pilot-playground-store";
 const TOGGLE_KEY_MUTATION_KEY = ["keys", "toggle"] as const;
 
