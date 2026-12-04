@@ -32,7 +32,7 @@ pub async fn ensure_bootstrap_accounts(
     repo::ensure_bootstrap_accounts(config, db).await
 }
 
-pub(crate) use repo::{AdminUserDto, InviteCodeDto};
+pub(crate) use repo::{AdminUserDto, InviteCodeDto, TenantsAuthSummary};
 
 pub(crate) async fn apply_balance_delta_in_tx(
     conn: &mut SqliteConnection,
@@ -50,8 +50,18 @@ pub(crate) async fn get_user_balance_and_status(
     repo::get_user_balance_and_status(reader, user_id).await
 }
 
-pub(crate) async fn list_users(reader: &SqlitePool) -> Result<Vec<AdminUserDto>, ApiError> {
-    repo::list_users(reader).await
+pub(crate) async fn list_users_bounded(
+    reader: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<AdminUserDto>, ApiError> {
+    repo::list_users_bounded(reader, limit).await
+}
+
+pub(crate) async fn summarize_users_and_invites(
+    reader: &SqlitePool,
+    now_ms: i64,
+) -> Result<TenantsAuthSummary, ApiError> {
+    repo::summarize_users_and_invites(reader, now_ms).await
 }
 
 pub(crate) async fn set_user_status(
@@ -75,6 +85,9 @@ pub(crate) async fn issue_invite_codes(
     repo::issue_invite_codes(db, created_by, count, note, expires_at_ms, now_ms).await
 }
 
-pub(crate) async fn list_invite_codes(reader: &SqlitePool) -> Result<Vec<InviteCodeDto>, ApiError> {
-    repo::list_invite_codes(reader).await
+pub(crate) async fn list_invite_codes_bounded(
+    reader: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<InviteCodeDto>, ApiError> {
+    repo::list_invite_codes_bounded(reader, limit).await
 }

@@ -202,7 +202,7 @@ async fn execute_single_candidate(
     let started = Instant::now();
 
     let send_fut = state
-        .outbound_http_client(true)
+        .outbound_http_client(candidate.use_outbound_proxy)
         .post(&endpoint_url)
         .header(
             header::AUTHORIZATION,

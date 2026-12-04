@@ -34,7 +34,14 @@ pub(super) struct RedemptionCodeDto {
     pub redeemed_by: Option<String>,
     pub redeemed_at_ms: Option<i64>,
     pub expires_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RedemptionsSummary {
+    pub total_redemptions: i64,
+    pub unredeemed_total_nano_usd: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +70,7 @@ pub(super) async fn redeem_code(
     let ledger_id = generate_ledger_id();
 
     let maybe_row = sqlx::query(
-        "SELECT amount_nano_usd, batch_tag, redeemed_by, expires_at_ms
+        "SELECT amount_nano_usd, batch_tag, redeemed_by, expires_at_ms, revoked_at_ms
          FROM redemption_codes
          WHERE code = ?",
     )
@@ -85,6 +92,12 @@ pub(super) async fn redeem_code(
         ));
     }
 
+    let revoked_at_ms: Option<i64> = row.try_get("revoked_at_ms")?;
+    if revoked_at_ms.is_some() {
+        return Err(ApiError::code_invalid("redemption code has been revoked")
+            .with_field("code", "redemption code has been revoked"));
+    }
+
     let expires_at_ms: Option<i64> = row.try_get("expires_at_ms")?;
     if expires_at_ms.is_some_and(|exp| exp <= now_ms) {
         return Err(ApiError::code_invalid("redemption code has expired")
@@ -99,6 +112,7 @@ pub(super) async fn redeem_code(
          SET redeemed_by = ?, redeemed_at_ms = ?
          WHERE code = ?
            AND redeemed_by IS NULL
+           AND revoked_at_ms IS NULL
            AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
     )
     .bind(user_id)
@@ -303,6 +317,7 @@ pub(super) async fn issue_redemption_codes(
             redeemed_by: None,
             redeemed_at_ms: None,
             expires_at_ms: spec.expires_at_ms,
+            revoked_at_ms: None,
             created_at_ms: now_ms,
         });
     }
@@ -311,14 +326,17 @@ pub(super) async fn issue_redemption_codes(
     Ok(created)
 }
 
-pub(super) async fn list_redemption_codes(
+pub(super) async fn list_redemption_codes_bounded(
     reader: &SqlitePool,
+    limit: i64,
 ) -> Result<Vec<RedemptionCodeDto>, ApiError> {
     let rows = sqlx::query(
-        "SELECT code, amount_nano_usd, batch_tag, created_by, redeemed_by, redeemed_at_ms, expires_at_ms, created_at_ms
+        "SELECT code, amount_nano_usd, batch_tag, created_by, redeemed_by, redeemed_at_ms, expires_at_ms, revoked_at_ms, created_at_ms
          FROM redemption_codes
-         ORDER BY created_at_ms DESC, code ASC",
+         ORDER BY created_at_ms DESC, code ASC
+         LIMIT ?",
     )
+    .bind(limit)
     .fetch_all(reader)
     .await?;
 
@@ -332,10 +350,93 @@ pub(super) async fn list_redemption_codes(
             redeemed_by: row.try_get("redeemed_by")?,
             redeemed_at_ms: row.try_get("redeemed_at_ms")?,
             expires_at_ms: row.try_get("expires_at_ms")?,
+            revoked_at_ms: row.try_get("revoked_at_ms")?,
             created_at_ms: row.try_get("created_at_ms")?,
         });
     }
     Ok(out)
+}
+
+pub(super) async fn revoke_redemption_code(
+    db: &DbPools,
+    normalized_code: &str,
+    now_ms: i64,
+) -> Result<RedemptionCodeDto, ApiError> {
+    let mut tx = db.begin_immediate().await?;
+
+    let maybe_row = sqlx::query(
+        "SELECT code, amount_nano_usd, batch_tag, created_by, redeemed_by, redeemed_at_ms, expires_at_ms, revoked_at_ms, created_at_ms
+         FROM redemption_codes
+         WHERE code = ?",
+    )
+    .bind(normalized_code)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = maybe_row else {
+        return Err(ApiError::not_found("redemption code not found"));
+    };
+
+    let redeemed_by: Option<String> = row.try_get("redeemed_by")?;
+    if redeemed_by.is_some() {
+        return Err(ApiError::conflict_already_used(
+            "redemption code has already been used",
+        ));
+    }
+
+    let existing_revoked: Option<i64> = row.try_get("revoked_at_ms")?;
+    let effective_revoked = match existing_revoked {
+        Some(ts) => ts,
+        None => {
+            sqlx::query(
+                "UPDATE redemption_codes
+                 SET revoked_at_ms = ?
+                 WHERE code = ? AND redeemed_by IS NULL",
+            )
+            .bind(now_ms)
+            .bind(normalized_code)
+            .execute(&mut *tx)
+            .await?;
+            now_ms
+        }
+    };
+
+    let dto = RedemptionCodeDto {
+        code: row.try_get("code")?,
+        amount_nano_usd: row.try_get("amount_nano_usd")?,
+        batch_tag: row.try_get("batch_tag")?,
+        created_by: row.try_get("created_by")?,
+        redeemed_by: None,
+        redeemed_at_ms: row.try_get("redeemed_at_ms")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+        revoked_at_ms: Some(effective_revoked),
+        created_at_ms: row.try_get("created_at_ms")?,
+    };
+    tx.commit().await?;
+    Ok(dto)
+}
+
+pub(super) async fn summarize_redemption_codes(
+    reader: &SqlitePool,
+    now_ms: i64,
+) -> Result<RedemptionsSummary, ApiError> {
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS total_redemptions,
+                COALESCE(SUM(CASE
+                    WHEN redeemed_by IS NULL
+                     AND revoked_at_ms IS NULL
+                     AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+                    THEN amount_nano_usd ELSE 0 END), 0) AS unredeemed_total_nano_usd
+         FROM redemption_codes",
+    )
+    .bind(now_ms)
+    .fetch_one(reader)
+    .await?;
+
+    Ok(RedemptionsSummary {
+        total_redemptions: row.try_get("total_redemptions")?,
+        unredeemed_total_nano_usd: row.try_get("unredeemed_total_nano_usd")?,
+    })
 }
 
 pub(super) async fn append_usage_charge_in_tx(

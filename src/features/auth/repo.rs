@@ -81,7 +81,16 @@ pub(crate) struct InviteCodeDto {
     pub used_by: Option<String>,
     pub used_at_ms: Option<i64>,
     pub expires_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
     pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TenantsAuthSummary {
+    pub total_users: i64,
+    pub active_users: i64,
+    pub total_invites: i64,
+    pub unused_invites: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +153,7 @@ pub(super) async fn preflight_invite_code_valid(
     now_ms: i64,
 ) -> Result<bool, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT used_by, expires_at_ms
+        "SELECT used_by, expires_at_ms, revoked_at_ms
          FROM invite_codes
          WHERE code = ?",
     )
@@ -157,7 +166,12 @@ pub(super) async fn preflight_invite_code_valid(
     };
     let used_by: Option<String> = row.try_get("used_by")?;
     let expires_at_ms: Option<i64> = row.try_get("expires_at_ms")?;
-    Ok(used_by.is_none() && expires_at_ms.is_none_or(|exp| exp > now_ms))
+    let revoked_at_ms: Option<i64> = row.try_get("revoked_at_ms")?;
+    Ok(
+        used_by.is_none()
+            && revoked_at_ms.is_none()
+            && expires_at_ms.is_none_or(|exp| exp > now_ms),
+    )
 }
 
 pub(super) async fn ensure_bootstrap_accounts(
@@ -399,7 +413,7 @@ pub(super) async fn register_user_with_invite(
 
     // 1. Validate invite code state inside BEGIN IMMEDIATE writer lock
     let invite_row = sqlx::query(
-        "SELECT used_by, expires_at_ms
+        "SELECT used_by, expires_at_ms, revoked_at_ms
          FROM invite_codes
          WHERE code = ?",
     )
@@ -413,7 +427,11 @@ pub(super) async fn register_user_with_invite(
 
     let used_by: Option<String> = invite_row.try_get("used_by")?;
     let invite_expires_at_ms: Option<i64> = invite_row.try_get("expires_at_ms")?;
-    if used_by.is_some() || invite_expires_at_ms.is_some_and(|exp| exp <= now_ms) {
+    let revoked_at_ms: Option<i64> = invite_row.try_get("revoked_at_ms")?;
+    if used_by.is_some()
+        || revoked_at_ms.is_some()
+        || invite_expires_at_ms.is_some_and(|exp| exp <= now_ms)
+    {
         return Err(ApiError::code_invalid("invite code is invalid or expired"));
     }
 
@@ -458,6 +476,7 @@ pub(super) async fn register_user_with_invite(
          SET used_by = ?, used_at_ms = ?
          WHERE code = ?
            AND used_by IS NULL
+           AND revoked_at_ms IS NULL
            AND (expires_at_ms IS NULL OR expires_at_ms > ?)",
     )
     .bind(&new_user_id)
@@ -652,12 +671,17 @@ pub(super) async fn get_user_balance_and_status(
     Ok(Some((status, balance)))
 }
 
-pub(super) async fn list_users(reader: &SqlitePool) -> Result<Vec<AdminUserDto>, ApiError> {
+pub(super) async fn list_users_bounded(
+    reader: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<AdminUserDto>, ApiError> {
     let rows = sqlx::query(
         "SELECT id, email, display_name, role, status, balance_nano_usd, created_at_ms, updated_at_ms
          FROM users
-         ORDER BY created_at_ms DESC, id DESC",
+         ORDER BY created_at_ms DESC, id DESC
+         LIMIT ?",
     )
+    .bind(limit)
     .fetch_all(reader)
     .await?;
 
@@ -681,6 +705,94 @@ pub(super) async fn list_users(reader: &SqlitePool) -> Result<Vec<AdminUserDto>,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(super) async fn list_users(reader: &SqlitePool) -> Result<Vec<AdminUserDto>, ApiError> {
+    list_users_bounded(reader, 500).await
+}
+
+pub(super) async fn get_user_password_hash(
+    reader: &SqlitePool,
+    user_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let hash = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(reader)
+        .await?;
+    Ok(hash)
+}
+
+pub(super) async fn user_exists(reader: &SqlitePool, user_id: &str) -> Result<bool, ApiError> {
+    let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+        .bind(user_id)
+        .fetch_one(reader)
+        .await?;
+    Ok(exists != 0)
+}
+
+pub(super) async fn update_own_password_and_revoke_other_sessions(
+    db: &DbPools,
+    user_id: &str,
+    keep_session_id: &str,
+    new_password_hash: &str,
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    let mut tx = db.begin_immediate().await?;
+    let res = sqlx::query(
+        "UPDATE users
+         SET password_hash = ?, updated_at_ms = ?
+         WHERE id = ?",
+    )
+    .bind(new_password_hash)
+    .bind(now_ms)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("user not found"));
+    }
+
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id != ?")
+        .bind(user_id)
+        .bind(keep_session_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn admin_reset_user_password(
+    db: &DbPools,
+    target_user_id: &str,
+    new_password_hash: &str,
+    now_ms: i64,
+) -> Result<(), ApiError> {
+    let mut tx = db.begin_immediate().await?;
+    let res = sqlx::query(
+        "UPDATE users
+         SET password_hash = ?, updated_at_ms = ?
+         WHERE id = ?",
+    )
+    .bind(new_password_hash)
+    .bind(now_ms)
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found("user not found"));
+    }
+
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(super) async fn set_user_status(
@@ -801,6 +913,7 @@ pub(super) async fn issue_invite_codes(
             used_by: None,
             used_at_ms: None,
             expires_at_ms,
+            revoked_at_ms: None,
             created_at_ms: now_ms,
         });
     }
@@ -808,12 +921,17 @@ pub(super) async fn issue_invite_codes(
     Ok(created)
 }
 
-pub(super) async fn list_invite_codes(reader: &SqlitePool) -> Result<Vec<InviteCodeDto>, ApiError> {
+pub(super) async fn list_invite_codes_bounded(
+    reader: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<InviteCodeDto>, ApiError> {
     let rows = sqlx::query(
-        "SELECT code, note, created_by, used_by, used_at_ms, expires_at_ms, created_at_ms
+        "SELECT code, note, created_by, used_by, used_at_ms, expires_at_ms, revoked_at_ms, created_at_ms
          FROM invite_codes
-         ORDER BY created_at_ms DESC, code ASC",
+         ORDER BY created_at_ms DESC, code ASC
+         LIMIT ?",
     )
+    .bind(limit)
     .fetch_all(reader)
     .await?;
 
@@ -826,10 +944,107 @@ pub(super) async fn list_invite_codes(reader: &SqlitePool) -> Result<Vec<InviteC
             used_by: row.try_get("used_by")?,
             used_at_ms: row.try_get("used_at_ms")?,
             expires_at_ms: row.try_get("expires_at_ms")?,
+            revoked_at_ms: row.try_get("revoked_at_ms")?,
             created_at_ms: row.try_get("created_at_ms")?,
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(super) async fn list_invite_codes(reader: &SqlitePool) -> Result<Vec<InviteCodeDto>, ApiError> {
+    list_invite_codes_bounded(reader, 500).await
+}
+
+pub(super) async fn revoke_invite_code(
+    db: &DbPools,
+    normalized_code: &str,
+    now_ms: i64,
+) -> Result<InviteCodeDto, ApiError> {
+    let mut tx = db.begin_immediate().await?;
+
+    let maybe_row = sqlx::query(
+        "SELECT code, note, created_by, used_by, used_at_ms, expires_at_ms, revoked_at_ms, created_at_ms
+         FROM invite_codes
+         WHERE code = ?",
+    )
+    .bind(normalized_code)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = maybe_row else {
+        return Err(ApiError::not_found("invite code not found"));
+    };
+
+    let used_by: Option<String> = row.try_get("used_by")?;
+    if used_by.is_some() {
+        return Err(ApiError::conflict_already_used(
+            "invite code has already been used",
+        ));
+    }
+
+    let existing_revoked: Option<i64> = row.try_get("revoked_at_ms")?;
+    let effective_revoked = match existing_revoked {
+        Some(ts) => ts,
+        None => {
+            sqlx::query(
+                "UPDATE invite_codes
+                 SET revoked_at_ms = ?
+                 WHERE code = ? AND used_by IS NULL",
+            )
+            .bind(now_ms)
+            .bind(normalized_code)
+            .execute(&mut *tx)
+            .await?;
+            now_ms
+        }
+    };
+
+    let dto = InviteCodeDto {
+        code: row.try_get("code")?,
+        note: row.try_get("note")?,
+        created_by: row.try_get("created_by")?,
+        used_by: None,
+        used_at_ms: row.try_get("used_at_ms")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+        revoked_at_ms: Some(effective_revoked),
+        created_at_ms: row.try_get("created_at_ms")?,
+    };
+    tx.commit().await?;
+    Ok(dto)
+}
+
+pub(super) async fn summarize_users_and_invites(
+    reader: &SqlitePool,
+    now_ms: i64,
+) -> Result<TenantsAuthSummary, ApiError> {
+    let user_row = sqlx::query(
+        "SELECT COUNT(*) AS total_users,
+                COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_users
+         FROM users",
+    )
+    .fetch_one(reader)
+    .await?;
+
+    let inv_row = sqlx::query(
+        "SELECT COUNT(*) AS total_invites,
+                COALESCE(SUM(CASE
+                    WHEN used_by IS NULL
+                     AND revoked_at_ms IS NULL
+                     AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+                    THEN 1 ELSE 0 END), 0) AS unused_invites
+         FROM invite_codes",
+    )
+    .bind(now_ms)
+    .fetch_one(reader)
+    .await?;
+
+    Ok(TenantsAuthSummary {
+        total_users: user_row.try_get("total_users")?,
+        active_users: user_row.try_get("active_users")?,
+        total_invites: inv_row.try_get("total_invites")?,
+        unused_invites: inv_row.try_get("unused_invites")?,
+    })
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {

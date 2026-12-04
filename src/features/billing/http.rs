@@ -1,4 +1,4 @@
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -20,6 +20,8 @@ use crate::features::observability::{self, WalletBucketDto};
 use crate::shared::error::{ApiError, ApiJson, now_ms};
 
 const DEFAULT_RECENT_LEDGER_LIMIT: i64 = 100;
+const DEFAULT_TENANTS_LIST_LIMIT: i64 = 200;
+const MAX_TENANTS_LIST_LIMIT: i64 = 500;
 
 type MaybeReqId = Option<Extension<RequestId>>;
 
@@ -89,13 +91,38 @@ impl AdminUserResponseDto {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminTenantsQuery {
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminTenantsSummaryDto {
+    total_users: i64,
+    active_users: i64,
+    total_invites: i64,
+    unused_invites: i64,
+    total_redemptions: i64,
+    unredeemed_total_nano_usd: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminTenantsResponse {
     server_now_ms: i64,
+    summary: AdminTenantsSummaryDto,
     users: Vec<AdminUserResponseDto>,
     invite_codes: Vec<InviteCodeDto>,
     redemption_codes: Vec<RedemptionCodeDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeRedemptionResponse {
+    server_now_ms: i64,
+    code: RedemptionCodeDto,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,20 +275,33 @@ async fn admin_list_tenants_handler(
     State(state): State<AppState>,
     maybe_req_id: MaybeReqId,
     AdminUser(_admin): AdminUser,
+    Query(query): Query<AdminTenantsQuery>,
 ) -> Result<Response, ApiError> {
+    let raw_limit = query.limit.unwrap_or(DEFAULT_TENANTS_LIST_LIMIT);
+    if raw_limit <= 0 {
+        return Err(attach_req_id(
+            ApiError::validation_failed("limit must be at least 1")
+                .with_field("limit", "must be at least 1"),
+            &maybe_req_id,
+        ));
+    }
+    let effective_limit = raw_limit.min(MAX_TENANTS_LIST_LIMIT);
     let server_now_ms = now_ms();
 
-    let (raw_users, invite_codes, redemption_codes, active_keys_map) = tokio::try_join!(
-        auth::list_users(&state.db.reader),
-        auth::list_invite_codes(&state.db.reader),
-        repo::list_redemption_codes(&state.db.reader),
-        async {
-            keys::count_active_keys_by_users(&state.db.reader, server_now_ms)
-                .await
-                .map_err(ApiError::from)
-        },
-    )
-    .map_err(|err| attach_req_id(err, &maybe_req_id))?;
+    let (raw_users, invite_codes, redemption_codes, active_keys_map, auth_summary, rdm_summary) =
+        tokio::try_join!(
+            auth::list_users_bounded(&state.db.reader, effective_limit),
+            auth::list_invite_codes_bounded(&state.db.reader, effective_limit),
+            repo::list_redemption_codes_bounded(&state.db.reader, effective_limit),
+            async {
+                keys::count_active_keys_by_users(&state.db.reader, server_now_ms)
+                    .await
+                    .map_err(ApiError::from)
+            },
+            auth::summarize_users_and_invites(&state.db.reader, server_now_ms),
+            repo::summarize_redemption_codes(&state.db.reader, server_now_ms),
+        )
+        .map_err(|err| attach_req_id(err, &maybe_req_id))?;
 
     let users = raw_users
         .into_iter()
@@ -273,6 +313,14 @@ async fn admin_list_tenants_handler(
 
     Ok(Json(AdminTenantsResponse {
         server_now_ms,
+        summary: AdminTenantsSummaryDto {
+            total_users: auth_summary.total_users,
+            active_users: auth_summary.active_users,
+            total_invites: auth_summary.total_invites,
+            unused_invites: auth_summary.unused_invites,
+            total_redemptions: rdm_summary.total_redemptions,
+            unredeemed_total_nano_usd: rdm_summary.unredeemed_total_nano_usd,
+        },
         users,
         invite_codes,
         redemption_codes,
@@ -408,6 +456,29 @@ async fn admin_create_redemptions_handler(
     Ok(resp)
 }
 
+async fn admin_revoke_redemption_handler(
+    State(state): State<AppState>,
+    maybe_req_id: MaybeReqId,
+    _admin: AdminUser,
+    Path(raw_code): Path<String>,
+) -> Result<Response, ApiError> {
+    let normalized = normalize_redemption_code(&raw_code).map_err(|_| {
+        attach_req_id(
+            ApiError::not_found("redemption code not found"),
+            &maybe_req_id,
+        )
+    })?;
+    let server_now_ms = now_ms();
+    let code = repo::revoke_redemption_code(&state.db, &normalized, server_now_ms)
+        .await
+        .map_err(|err| attach_req_id(err, &maybe_req_id))?;
+    Ok(Json(RevokeRedemptionResponse {
+        server_now_ms,
+        code,
+    })
+    .into_response())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/wallet/overview", get(wallet_overview_handler))
@@ -425,5 +496,9 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/codes/redemptions",
             post(admin_create_redemptions_handler),
+        )
+        .route(
+            "/admin/codes/redemptions/{code}/revoke",
+            post(admin_revoke_redemption_handler),
         )
 }

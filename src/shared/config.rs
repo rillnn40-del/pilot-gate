@@ -665,6 +665,13 @@ fn is_valid_email(email: &str) -> bool {
         && !domain.ends_with('.')
 }
 
+pub fn is_weak_password(password: &str) -> bool {
+    WEAK_PASSWORDS
+        .iter()
+        .any(|weak| password.eq_ignore_ascii_case(weak))
+        || (password.len() >= 8 && is_all_same_byte(password.as_bytes()))
+}
+
 fn validate_admin_password(password: &str) -> Result<(), ConfigError> {
     if WEAK_PASSWORDS
         .iter()

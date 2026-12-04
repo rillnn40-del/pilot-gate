@@ -4,11 +4,48 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::shared::error::ApiError;
 
 const MAX_BACKOFF_COOLDOWN_MS: i64 = 300_000;
 const MAX_RETRY_AFTER_SECS: u64 = 3_600;
 const MAX_SWRR_PERIOD: u64 = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelProtocol {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
+impl ChannelProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Some(Self::Openai),
+            "anthropic" => Some(Self::Anthropic),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn build_anthropic_endpoint_url(base_url: &str, subpath_after_v1: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let sub = subpath_after_v1.trim_start_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/{sub}")
+    } else {
+        format!("{base}/v1/{sub}")
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct UpstreamSecret(String);
@@ -41,6 +78,8 @@ pub(super) struct RoutableChannel {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
@@ -54,6 +93,8 @@ pub(super) struct SelectedSlot {
     pub channel_id: String,
     pub channel_name: String,
     pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
@@ -167,6 +208,8 @@ pub(super) fn plan_route_candidates(
                         channel_id: ch.id.clone(),
                         channel_name: ch.name.clone(),
                         base_url: ch.base_url.clone(),
+                        upstream_protocol: ch.upstream_protocol,
+                        use_outbound_proxy: ch.use_outbound_proxy,
                         priority: ch.priority,
                         weight: ch.weight,
                         timeout_ms: ch.timeout_ms,
@@ -456,6 +499,8 @@ mod tests {
             id: id.to_string(),
             name: format!("Channel {id}"),
             base_url: format!("https://{id}.example.com/v1"),
+            upstream_protocol: ChannelProtocol::Openai,
+            use_outbound_proxy: true,
             priority,
             weight,
             timeout_ms: 30_000,

@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::domain::{
     MAX_PASSWORD_CHARS, UserRole, UserStatus, normalize_and_validate_email, normalize_invite_code,
-    utc_day_start_ms, validate_display_name, validate_password_length, verify_csrf_token,
-    verify_same_origin,
+    utc_day_start_ms, validate_display_name, validate_new_password, validate_password_length,
+    verify_csrf_token, verify_same_origin,
 };
 use super::limiter::{LOGIN_ACCOUNT_RPM, LOGIN_IP_RPM, REGISTER_IP_RPM, extract_client_ip_key};
 use super::repo::{self, SESSION_COOKIE_MAX_AGE_SECS, SESSION_COOKIE_NAME};
@@ -538,10 +538,163 @@ async fn logout_handler(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+impl std::fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminResetPasswordRequest {
+    new_password: String,
+}
+
+impl std::fmt::Debug for AdminResetPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminResetPasswordRequest")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerAckResponse {
+    server_now_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeInviteResponse {
+    server_now_ms: i64,
+    code: repo::InviteCodeDto,
+}
+
+async fn change_password_handler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    if req.current_password.is_empty() || req.current_password.chars().count() > MAX_PASSWORD_CHARS
+    {
+        return Err(ApiError::invalid_credentials("当前密码不正确"));
+    }
+
+    validate_new_password(&req.new_password, "newPassword")?;
+    if req.new_password == req.current_password {
+        return Err(ApiError::validation_failed("新密码不能与当前密码相同")
+            .with_field("newPassword", "must differ from currentPassword"));
+    }
+
+    let Some(stored_hash) = repo::get_user_password_hash(&state.db.reader, &user.user_id).await?
+    else {
+        return Err(ApiError::session_expired("user account not found"));
+    };
+
+    let current_password = req.current_password;
+    let new_password = req.new_password;
+
+    // Hard Invariant #2: Argon2id verify + hash strictly outside SQLite transaction!
+    let new_hash =
+        tokio::task::spawn_blocking(move || -> Result<Option<String>, crypto::CryptoError> {
+            if !crypto::verify_password(&current_password, &stored_hash)? {
+                return Ok(None);
+            }
+            let hashed = crypto::hash_password(&new_password)?;
+            Ok(Some(hashed))
+        })
+        .await
+        .map_err(|_| ApiError::internal("password update task failed"))?
+        .map_err(|_| ApiError::internal("password hashing failed"))?;
+
+    let Some(new_hash) = new_hash else {
+        return Err(ApiError::invalid_credentials("当前密码不正确"));
+    };
+
+    let server_now_ms = now_ms();
+    repo::update_own_password_and_revoke_other_sessions(
+        &state.db,
+        &user.user_id,
+        &user.session_id,
+        &new_hash,
+        server_now_ms,
+    )
+    .await?;
+
+    Ok(Json(ServerAckResponse { server_now_ms }).into_response())
+}
+
+async fn admin_reset_user_password_handler(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(target_user_id): Path<String>,
+    ApiJson(req): ApiJson<AdminResetPasswordRequest>,
+) -> Result<Response, ApiError> {
+    let target_id = target_user_id.trim().to_string();
+    if target_id == admin.user_id {
+        return Err(ApiError::validation_failed(
+            "不能在此重置当前管理员自身密码，请使用左下角个人改密入口",
+        ));
+    }
+
+    validate_new_password(&req.new_password, "newPassword")?;
+
+    if !repo::user_exists(&state.db.reader, &target_id).await? {
+        return Err(ApiError::not_found("user not found"));
+    }
+
+    let new_password = req.new_password;
+    let new_hash = tokio::task::spawn_blocking(move || crypto::hash_password(&new_password))
+        .await
+        .map_err(|_| ApiError::internal("password hashing task failed"))?
+        .map_err(|_| ApiError::internal("password hashing failed"))?;
+
+    let server_now_ms = now_ms();
+    repo::admin_reset_user_password(&state.db, &target_id, &new_hash, server_now_ms).await?;
+
+    Ok(Json(ServerAckResponse { server_now_ms }).into_response())
+}
+
+async fn admin_revoke_invite_handler(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path(raw_code): Path<String>,
+) -> Result<Response, ApiError> {
+    let normalized = normalize_invite_code(&raw_code)
+        .map_err(|_| ApiError::not_found("invite code not found"))?;
+    let server_now_ms = now_ms();
+    let code = repo::revoke_invite_code(&state.db, &normalized, server_now_ms).await?;
+    Ok(Json(RevokeInviteResponse {
+        server_now_ms,
+        code,
+    })
+    .into_response())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/bootstrap", get(bootstrap_handler))
         .route("/auth/login", post(login_handler))
         .route("/auth/register", post(register_handler))
         .route("/auth/logout", post(logout_handler))
+        .route("/auth/password", post(change_password_handler))
+        .route(
+            "/admin/tenants/users/{id}/reset-password",
+            post(admin_reset_user_password_handler),
+        )
+        .route(
+            "/admin/codes/invites/{code}/revoke",
+            post(admin_revoke_invite_handler),
+        )
 }

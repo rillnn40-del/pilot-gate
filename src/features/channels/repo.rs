@@ -13,8 +13,9 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use super::ChannelRouterState;
 use super::domain::{
-    self, RoutableChannel, RoutableKeySlot, UpstreamSecret, compute_cooldown_until_ms,
-    plan_route_candidates, resolve_upstream_model, sanitize_error_summary,
+    self, ChannelProtocol, RoutableChannel, RoutableKeySlot, UpstreamSecret,
+    compute_cooldown_until_ms, plan_route_candidates, resolve_upstream_model,
+    sanitize_error_summary,
 };
 use crate::shared::config::AppConfig;
 use crate::shared::crypto;
@@ -50,7 +51,42 @@ const DEFAULT_SEED_MODELS: &[(&str, &str, i64, Option<i64>, i64)] = &[
         None,
         15_000_000_000,
     ),
+    (
+        "gpt-5.4",
+        "GPT-5.4",
+        2_500_000_000,
+        Some(625_000_000),
+        10_000_000_000,
+    ),
+    (
+        "gpt-5.4-mini",
+        "GPT-5.4 mini",
+        250_000_000,
+        Some(62_500_000),
+        1_000_000_000,
+    ),
+    (
+        "claude-sonnet-4-6",
+        "Claude Sonnet 4.6",
+        3_000_000_000,
+        Some(300_000_000),
+        15_000_000_000,
+    ),
+    (
+        "deepseek-r1",
+        "DeepSeek R1",
+        550_000_000,
+        Some(140_000_000),
+        2_190_000_000,
+    ),
 ];
+
+pub(super) fn default_seed_model_ids() -> Vec<String> {
+    DEFAULT_SEED_MODELS
+        .iter()
+        .map(|&(id, ..)| id.to_string())
+        .collect()
+}
 
 const DEV_MOCK_CHANNEL_ID: &str = "ch_dev_mock";
 const DEV_MOCK_CHANNEL_KEY_ID: &str = "chk_dev_mock_1";
@@ -90,6 +126,8 @@ pub struct ChannelDto {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
     pub priority: i64,
     pub weight: i64,
     pub enabled: bool,
@@ -122,6 +160,8 @@ pub(crate) struct UpstreamCandidate {
     pub channel_id: String,
     pub channel_name: String,
     pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
@@ -130,6 +170,14 @@ pub(crate) struct UpstreamCandidate {
     pub channel_key_id: String,
     pub channel_key_mask: String,
     pub api_key: UpstreamSecret,
+}
+
+pub(super) struct ChannelProbeTarget {
+    pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
+    pub tested_key_mask: String,
+    pub secret: UpstreamSecret,
 }
 
 pub(super) struct PreparedNewKey {
@@ -141,6 +189,8 @@ pub(super) struct PreparedNewKey {
 pub(super) struct CreateChannelParams {
     pub name: String,
     pub base_url: String,
+    pub upstream_protocol: ChannelProtocol,
+    pub use_outbound_proxy: bool,
     pub priority: i64,
     pub weight: i64,
     pub enabled: bool,
@@ -154,6 +204,8 @@ pub(super) struct UpdateChannelParams {
     pub expected_version: i64,
     pub name: Option<String>,
     pub base_url: Option<String>,
+    pub upstream_protocol: Option<ChannelProtocol>,
+    pub use_outbound_proxy: Option<bool>,
     pub priority: Option<i64>,
     pub weight: Option<i64>,
     pub enabled: Option<bool>,
@@ -216,7 +268,7 @@ async fn load_channel_in_conn(
     channel_id: &str,
 ) -> Result<Option<ChannelDto>, ApiError> {
     let maybe_ch = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
+        "SELECT id, name, base_url, upstream_protocol, use_outbound_proxy, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
          FROM channels
          WHERE id = ?",
     )
@@ -245,11 +297,16 @@ async fn load_channel_in_conn(
 
     let enabled_int: i64 = ch_row.try_get("enabled")?;
     let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
+    let use_proxy_int: i64 = ch_row.try_get("use_outbound_proxy")?;
+    let proto_raw: String = ch_row.try_get("upstream_protocol")?;
+    let upstream_protocol = ChannelProtocol::parse(&proto_raw).unwrap_or_default();
     let model_map_json: String = ch_row.try_get("model_map_json")?;
     Ok(Some(ChannelDto {
         id: ch_row.try_get("id")?,
         name: ch_row.try_get("name")?,
         base_url: ch_row.try_get("base_url")?,
+        upstream_protocol,
+        use_outbound_proxy: use_proxy_int != 0,
         priority: ch_row.try_get("priority")?,
         weight: ch_row.try_get("weight")?,
         enabled: enabled_int != 0,
@@ -265,7 +322,7 @@ async fn load_channel_in_conn(
 
 pub(super) async fn list_channels(reader: &SqlitePool) -> Result<Vec<ChannelDto>, ApiError> {
     let ch_rows = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
+        "SELECT id, name, base_url, upstream_protocol, use_outbound_proxy, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
          FROM channels
          ORDER BY priority ASC, created_at_ms ASC, id ASC",
     )
@@ -298,12 +355,17 @@ pub(super) async fn list_channels(reader: &SqlitePool) -> Result<Vec<ChannelDto>
         let id: String = ch_row.try_get("id")?;
         let enabled_int: i64 = ch_row.try_get("enabled")?;
         let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
+        let use_proxy_int: i64 = ch_row.try_get("use_outbound_proxy")?;
+        let proto_raw: String = ch_row.try_get("upstream_protocol")?;
+        let upstream_protocol = ChannelProtocol::parse(&proto_raw).unwrap_or_default();
         let model_map_json: String = ch_row.try_get("model_map_json")?;
         let keys = keys_by_channel.remove(&id).unwrap_or_default();
         out.push(ChannelDto {
             id,
             name: ch_row.try_get("name")?,
             base_url: ch_row.try_get("base_url")?,
+            upstream_protocol,
+            use_outbound_proxy: use_proxy_int != 0,
             priority: ch_row.try_get("priority")?,
             weight: ch_row.try_get("weight")?,
             enabled: enabled_int != 0,
@@ -328,15 +390,18 @@ pub(super) async fn create_channel(
     let model_map_json = encode_model_map_json(&params.model_map)?;
     let enabled_int = i64::from(params.enabled);
     let inject_int = i64::from(params.inject_include_usage);
+    let use_proxy_int = i64::from(params.use_outbound_proxy);
 
     let mut tx = db.begin_immediate().await?;
     sqlx::query(
-        "INSERT INTO channels (id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        "INSERT INTO channels (id, name, base_url, upstream_protocol, use_outbound_proxy, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(&channel_id)
     .bind(&params.name)
     .bind(&params.base_url)
+    .bind(params.upstream_protocol.as_str())
+    .bind(use_proxy_int)
     .bind(params.priority)
     .bind(params.weight)
     .bind(enabled_int)
@@ -384,6 +449,8 @@ pub(super) async fn create_channel(
         id: channel_id,
         name: params.name,
         base_url: params.base_url,
+        upstream_protocol: params.upstream_protocol,
+        use_outbound_proxy: params.use_outbound_proxy,
         priority: params.priority,
         weight: params.weight,
         enabled: params.enabled,
@@ -417,6 +484,12 @@ pub(super) async fn update_channel(
 
     let next_name = params.name.unwrap_or(existing.name);
     let next_base_url = params.base_url.unwrap_or(existing.base_url);
+    let next_protocol = params
+        .upstream_protocol
+        .unwrap_or(existing.upstream_protocol);
+    let next_use_proxy = params
+        .use_outbound_proxy
+        .unwrap_or(existing.use_outbound_proxy);
     let next_priority = params.priority.unwrap_or(existing.priority);
     let next_weight = params.weight.unwrap_or(existing.weight);
     let next_enabled = params.enabled.unwrap_or(existing.enabled);
@@ -430,11 +503,13 @@ pub(super) async fn update_channel(
 
     let res = sqlx::query(
         "UPDATE channels
-         SET name = ?, base_url = ?, priority = ?, weight = ?, enabled = ?, inject_include_usage = ?, model_map_json = ?, timeout_ms = ?, version = ?, updated_at_ms = ?
+         SET name = ?, base_url = ?, upstream_protocol = ?, use_outbound_proxy = ?, priority = ?, weight = ?, enabled = ?, inject_include_usage = ?, model_map_json = ?, timeout_ms = ?, version = ?, updated_at_ms = ?
          WHERE id = ? AND version = ?",
     )
     .bind(&next_name)
     .bind(&next_base_url)
+    .bind(next_protocol.as_str())
+    .bind(i64::from(next_use_proxy))
     .bind(next_priority)
     .bind(next_weight)
     .bind(i64::from(next_enabled))
@@ -460,6 +535,8 @@ pub(super) async fn update_channel(
         id: existing.id,
         name: next_name,
         base_url: next_base_url,
+        upstream_protocol: next_protocol,
+        use_outbound_proxy: next_use_proxy,
         priority: next_priority,
         weight: next_weight,
         enabled: next_enabled,
@@ -824,7 +901,7 @@ pub(crate) async fn select_candidates_for_model(
     }
 
     let ch_rows = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, inject_include_usage, model_map_json, timeout_ms
+        "SELECT id, name, base_url, upstream_protocol, use_outbound_proxy, priority, weight, inject_include_usage, model_map_json, timeout_ms
          FROM channels
          WHERE enabled = 1
          ORDER BY priority ASC, created_at_ms ASC, id ASC",
@@ -875,10 +952,15 @@ pub(crate) async fn select_candidates_for_model(
         }
         matching_channel_ids.push(id.clone());
         let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
+        let use_proxy_int: i64 = ch_row.try_get("use_outbound_proxy")?;
+        let proto_raw: String = ch_row.try_get("upstream_protocol")?;
+        let upstream_protocol = ChannelProtocol::parse(&proto_raw).unwrap_or_default();
         routable_channels.push(RoutableChannel {
             id,
             name: ch_row.try_get("name")?,
             base_url: ch_row.try_get("base_url")?,
+            upstream_protocol,
+            use_outbound_proxy: use_proxy_int != 0,
             priority: ch_row.try_get("priority")?,
             weight: ch_row.try_get("weight")?,
             timeout_ms: ch_row.try_get("timeout_ms")?,
@@ -909,6 +991,8 @@ pub(crate) async fn select_candidates_for_model(
             channel_id: slot.channel_id,
             channel_name: slot.channel_name,
             base_url: slot.base_url,
+            upstream_protocol: slot.upstream_protocol,
+            use_outbound_proxy: slot.use_outbound_proxy,
             priority: slot.priority,
             weight: slot.weight,
             timeout_ms: slot.timeout_ms,
@@ -1196,4 +1280,69 @@ pub(crate) async fn ensure_dev_channels_and_pricings(
 
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn load_channel_probe_target(
+    reader: &SqlitePool,
+    master_key: &[u8; 32],
+    channel_id: &str,
+    requested_key_id: Option<&str>,
+) -> Result<ChannelProbeTarget, ApiError> {
+    let maybe_ch = sqlx::query(
+        "SELECT base_url, upstream_protocol, use_outbound_proxy
+         FROM channels
+         WHERE id = ?",
+    )
+    .bind(channel_id)
+    .fetch_optional(reader)
+    .await?;
+
+    let Some(ch_row) = maybe_ch else {
+        return Err(ApiError::not_found("upstream channel not found"));
+    };
+
+    let base_url: String = ch_row.try_get("base_url")?;
+    let proto_raw: String = ch_row.try_get("upstream_protocol")?;
+    let upstream_protocol = ChannelProtocol::parse(&proto_raw).unwrap_or_default();
+    let use_proxy_int: i64 = ch_row.try_get("use_outbound_proxy")?;
+
+    let key_row = if let Some(kid) = requested_key_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let maybe_key = sqlx::query(
+            "SELECT key_ciphertext, key_mask
+             FROM channel_keys
+             WHERE channel_id = ? AND id = ?",
+        )
+        .bind(channel_id)
+        .bind(kid)
+        .fetch_optional(reader)
+        .await?;
+        maybe_key.ok_or_else(|| ApiError::not_found("channel key not found"))?
+    } else {
+        let maybe_key = sqlx::query(
+            "SELECT key_ciphertext, key_mask
+             FROM channel_keys
+             WHERE channel_id = ? AND enabled = 1
+             ORDER BY created_at_ms ASC, id ASC
+             LIMIT 1",
+        )
+        .bind(channel_id)
+        .fetch_optional(reader)
+        .await?;
+        maybe_key.ok_or_else(|| {
+            ApiError::validation_failed("该渠道暂无已启用的密钥，请先添加或启用至少一把密钥")
+        })?
+    };
+
+    let key_ciphertext: Vec<u8> = key_row.try_get("key_ciphertext")?;
+    let tested_key_mask: String = key_row.try_get("key_mask")?;
+    let plaintext = crypto::decrypt_secret(master_key, &key_ciphertext)
+        .map_err(|_| ApiError::internal("failed to decrypt upstream channel key"))?;
+
+    Ok(ChannelProbeTarget {
+        base_url,
+        upstream_protocol,
+        use_outbound_proxy: use_proxy_int != 0,
+        tested_key_mask,
+        secret: UpstreamSecret::new(plaintext),
+    })
 }

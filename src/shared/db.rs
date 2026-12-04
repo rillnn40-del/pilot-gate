@@ -105,6 +105,15 @@ pub fn embedded_migrator() -> sqlx::migrate::Migrator {
                 )),
                 false,
             ),
+            Migration::new(
+                3,
+                Cow::Borrowed("v03 protocols and ops"),
+                MigrationType::Simple,
+                SqlStr::from_static(include_str!(
+                    "../../migrations/0003_v03_protocols_and_ops.sql"
+                )),
+                false,
+            ),
         ]),
         ..Migrator::DEFAULT
     }

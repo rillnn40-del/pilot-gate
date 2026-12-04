@@ -9,6 +9,7 @@ const INVITE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_EMAIL_LEN: usize = 254;
 const MIN_PASSWORD_CHARS: usize = 8;
 pub(super) const MAX_PASSWORD_CHARS: usize = 256;
+const MAX_NEW_PASSWORD_CHARS: usize = 128;
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 const MAX_INVITE_CODE_LEN: usize = 64;
 
@@ -113,6 +114,23 @@ pub(super) fn validate_password_length(password: &str) -> Result<(), ApiError> {
             ApiError::validation_failed("password must not exceed 256 characters")
                 .with_field("password", "must not exceed 256 characters"),
         );
+    }
+    Ok(())
+}
+
+pub(super) fn validate_new_password(password: &str, field: &str) -> Result<(), ApiError> {
+    let count = password.chars().count();
+    if !(MIN_PASSWORD_CHARS..=MAX_NEW_PASSWORD_CHARS).contains(&count) {
+        return Err(
+            ApiError::validation_failed("password must be between 8 and 128 characters")
+                .with_field(field, "must be between 8 and 128 characters"),
+        );
+    }
+    if crate::shared::config::is_weak_password(password) {
+        return Err(ApiError::validation_failed(
+            "password is too weak; avoid common or repeating passwords",
+        )
+        .with_field(field, "password is too weak"));
     }
     Ok(())
 }

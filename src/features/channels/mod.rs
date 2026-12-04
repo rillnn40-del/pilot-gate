@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use domain::ChannelProtocol;
 pub use http::router;
 pub use repo::{AvailableModelDto, ChannelDto, ChannelKeyDto, ModelPricingDto};
 
