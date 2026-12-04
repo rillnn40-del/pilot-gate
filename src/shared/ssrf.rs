@@ -493,6 +493,20 @@ where
     }
 }
 
+/// Walks `err` and its `.source()` chain to extract any connect-layer `SsrfError`.
+pub fn contains_ssrf_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a SsrfError> {
+    let mut current: Option<&'a (dyn std::error::Error + 'static)> = Some(err);
+    while let Some(cause) = current {
+        if let Some(ssrf_err) = cause.downcast_ref::<SsrfError>() {
+            return Some(ssrf_err);
+        }
+        current = cause.source();
+    }
+    None
+}
+
 /// Builds a shared `reqwest::Client` hardened against redirect smuggling, ambient proxy bypass,
 /// and connect-layer DNS rebinding. Fails closed if initialization fails.
 pub fn build_ssrf_safe_http_client(allow_private: bool) -> Result<reqwest::Client, reqwest::Error> {
@@ -850,7 +864,7 @@ mod tests {
             if let Some(ssrf_err) = cause.downcast_ref::<SsrfError>() {
                 assert!(matches!(
                     ssrf_err,
-                    SsrfError::BlockedPrivateOrLoopbackIp(ip) if ip == &IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    SsrfError::BlockedPrivateOrLoopbackIp(ip) if *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
                 ));
                 saw_ssrf_block = true;
                 break;
@@ -892,5 +906,13 @@ mod tests {
             tls_header[1], 0x03,
             "expected TLS record major version 0x03"
         );
+
+        // 4. contains_ssrf_error walks reqwest::Error source chain accurately
+        let found_ssrf = contains_ssrf_error(&rebind_err)
+            .expect("contains_ssrf_error must find connect-layer SsrfError");
+        assert!(matches!(
+            found_ssrf,
+            SsrfError::BlockedPrivateOrLoopbackIp(ip) if *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ));
     }
 }

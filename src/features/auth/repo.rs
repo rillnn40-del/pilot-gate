@@ -555,6 +555,30 @@ pub(super) async fn delete_session_by_id(db: &DbPools, session_id: &str) -> Resu
     Ok(())
 }
 
+pub(super) async fn prune_expired_sessions_batch(
+    db: &DbPools,
+    now_ms: i64,
+    batch_limit: u32,
+) -> Result<u64, ApiError> {
+    if batch_limit == 0 {
+        return Ok(0);
+    }
+    let limit = i64::from(batch_limit);
+    let mut tx = db.begin_immediate().await?;
+    let res = sqlx::query(
+        "DELETE FROM sessions
+         WHERE id IN (
+             SELECT id FROM sessions WHERE expires_at_ms <= ? ORDER BY expires_at_ms ASC LIMIT ?
+         )",
+    )
+    .bind(now_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected())
+}
+
 pub(super) async fn apply_balance_delta_in_tx(
     conn: &mut SqliteConnection,
     user_id: &str,

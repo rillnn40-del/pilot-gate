@@ -128,6 +128,7 @@ async fn spawn_audit_harness(dir: &TempDir, label: &str) -> AuditHarness {
         cookie_secure: Some(false),
         allow_private_upstream: false,
         dist_dir: None,
+        ..CliArgs::default()
     };
 
     let config = AppConfig::from_cli_args(args).unwrap();

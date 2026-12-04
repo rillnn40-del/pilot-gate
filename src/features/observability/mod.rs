@@ -13,6 +13,17 @@ pub use domain::{
 };
 pub use http::router;
 
+use crate::shared::db::DbPools;
+use crate::shared::error::ApiError;
+
+pub async fn prune_expired_usage_logs_batch(
+    db: &DbPools,
+    cutoff_ms: i64,
+    batch_limit: u32,
+) -> Result<u64, ApiError> {
+    repo::prune_expired_usage_logs_batch(db, cutoff_ms, batch_limit).await
+}
+
 #[cfg(test)]
 pub(crate) use domain::TodayUsageSummary;
 pub(crate) use domain::{RecordedLiveRequest, is_usage_error};

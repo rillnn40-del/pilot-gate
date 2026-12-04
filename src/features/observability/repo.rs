@@ -13,7 +13,32 @@ use super::domain::{
     TodayUsageSummary, UsageLogDto, User24hAndBuckets, WalletBucketDto, escape_sqlite_like,
     format_log_cursor, is_usage_error, utc_month_day_label,
 };
+use crate::shared::db::DbPools;
 use crate::shared::error::ApiError;
+
+pub(super) async fn prune_expired_usage_logs_batch(
+    db: &DbPools,
+    cutoff_ms: i64,
+    batch_limit: u32,
+) -> Result<u64, ApiError> {
+    if batch_limit == 0 {
+        return Ok(0);
+    }
+    let limit = i64::from(batch_limit);
+    let mut tx = db.begin_immediate().await?;
+    let res = sqlx::query(
+        "DELETE FROM usage_logs
+         WHERE id IN (
+             SELECT id FROM usage_logs WHERE created_at_ms < ? ORDER BY created_at_ms ASC LIMIT ?
+         )",
+    )
+    .bind(cutoff_ms)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected())
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct NewUsageLog {

@@ -40,7 +40,7 @@ subtle = "2.6"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["trace", "request-id", "util", "sensitive-headers"] }
+tower-http = { version = "0.7", features = ["trace", "request-id", "util", "sensitive-headers", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2.5"

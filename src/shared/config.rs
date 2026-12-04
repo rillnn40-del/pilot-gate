@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -47,6 +47,10 @@ pub enum ConfigError {
     MissingBootstrapAdmin(&'static str),
     InvalidAdminEmail(String),
     WeakAdminPassword(&'static str),
+    InvalidTrustedProxy(String),
+    InvalidMaxUserInflight(usize),
+    InvalidInflightReserveNanoUsd(i64),
+    InvalidLogRetentionDays(u32),
 }
 
 impl fmt::Display for ConfigError {
@@ -83,11 +87,136 @@ impl fmt::Display for ConfigError {
             Self::WeakAdminPassword(reason) => {
                 write!(f, "PILOT_ADMIN_PASSWORD rejected: {reason}")
             }
+            Self::InvalidTrustedProxy(entry) => write!(
+                f,
+                "invalid PILOT_TRUSTED_PROXIES entry '{entry}': expected IPv4/IPv6 address or CIDR"
+            ),
+            Self::InvalidMaxUserInflight(val) => write!(
+                f,
+                "PILOT_MAX_USER_INFLIGHT ({val}) must be between 1 and 1024"
+            ),
+            Self::InvalidInflightReserveNanoUsd(val) => write!(
+                f,
+                "PILOT_INFLIGHT_RESERVE_NANO_USD ({val}) must be between 0 and 1_000_000_000_000"
+            ),
+            Self::InvalidLogRetentionDays(val) => write!(
+                f,
+                "PILOT_LOG_RETENTION_DAYS ({val}) must be between 0 and 3650"
+            ),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 {
+        network: u32,
+        mask: u32,
+        prefix_len: u8,
+    },
+    V6 {
+        network: u128,
+        mask: u128,
+        prefix_len: u8,
+    },
+}
+
+pub fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(raw.to_string());
+        }
+
+        let (addr_part, prefix_opt) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => {
+                if prefix.is_empty() || prefix.contains('/') {
+                    return Err(trimmed.to_string());
+                }
+                let parsed_prefix = prefix.parse::<u8>().map_err(|_| trimmed.to_string())?;
+                (addr.trim(), Some(parsed_prefix))
+            }
+            None => (trimmed, None),
+        };
+
+        let raw_ip = addr_part
+            .parse::<IpAddr>()
+            .map_err(|_| trimmed.to_string())?;
+
+        match raw_ip {
+            IpAddr::V4(v4) => Self::from_v4(v4, prefix_opt.unwrap_or(32), trimmed),
+            IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    match prefix_opt {
+                        None => return Self::from_v4(mapped_v4, 32, trimmed),
+                        Some(p) if (96..=128).contains(&p) => {
+                            return Self::from_v4(mapped_v4, p - 96, trimmed);
+                        }
+                        Some(p) if p > 128 => return Err(trimmed.to_string()),
+                        Some(_) => {}
+                    }
+                }
+                Self::from_v6(v6, prefix_opt.unwrap_or(128), trimmed)
+            }
+        }
+    }
+
+    fn from_v4(v4: Ipv4Addr, prefix_len: u8, raw_for_err: &str) -> Result<Self, String> {
+        if prefix_len > 32 {
+            return Err(raw_for_err.to_string());
+        }
+        let mask = if prefix_len == 0 {
+            0_u32
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
+        let network = u32::from(v4) & mask;
+        Ok(Self::V4 {
+            network,
+            mask,
+            prefix_len,
+        })
+    }
+
+    fn from_v6(v6: Ipv6Addr, prefix_len: u8, raw_for_err: &str) -> Result<Self, String> {
+        if prefix_len > 128 {
+            return Err(raw_for_err.to_string());
+        }
+        let mask = if prefix_len == 0 {
+            0_u128
+        } else {
+            u128::MAX << (128 - prefix_len)
+        };
+        let network = u128::from(v6) & mask;
+        Ok(Self::V6 {
+            network,
+            mask,
+            prefix_len,
+        })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, normalize_peer_ip(ip)) {
+            (Self::V4 { network, mask, .. }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *network,
+            (Self::V6 { network, mask, .. }, IpAddr::V6(v6)) => {
+                (u128::from(v6) & *mask) == *network
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapAdmin {
@@ -134,6 +263,44 @@ pub struct CliArgs {
 
     #[arg(long, env = "PILOT_DIST_DIR")]
     pub dist_dir: Option<PathBuf>,
+
+    #[arg(long, env = "PILOT_TRUSTED_PROXIES")]
+    pub trusted_proxies: Option<String>,
+
+    #[arg(long, env = "PILOT_MAX_USER_INFLIGHT", default_value_t = 16)]
+    pub max_user_inflight: usize,
+
+    #[arg(
+        long,
+        env = "PILOT_INFLIGHT_RESERVE_NANO_USD",
+        default_value_t = 10_000_000,
+        allow_hyphen_values = true
+    )]
+    pub inflight_reserve_nano_usd: i64,
+
+    #[arg(long, env = "PILOT_LOG_RETENTION_DAYS", default_value_t = 30)]
+    pub log_retention_days: u32,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            dev: false,
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            database_url: "sqlite://pilot-gate.db?mode=rwc".to_string(),
+            admin_path: "/console".to_string(),
+            master_key: None,
+            admin_email: None,
+            admin_password: None,
+            cookie_secure: None,
+            allow_private_upstream: false,
+            dist_dir: None,
+            trusted_proxies: None,
+            max_user_inflight: 16,
+            inflight_reserve_nano_usd: 10_000_000,
+            log_retention_days: 30,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -148,6 +315,10 @@ pub struct AppConfig {
     pub cookie_secure: bool,
     pub allow_private_upstream: bool,
     pub dist_dir: Option<PathBuf>,
+    pub trusted_proxies: Vec<IpCidr>,
+    pub max_user_inflight: usize,
+    pub inflight_reserve_nano_usd: i64,
+    pub log_retention_days: u32,
 }
 
 impl fmt::Debug for AppConfig {
@@ -166,6 +337,10 @@ impl fmt::Debug for AppConfig {
             .field("cookie_secure", &self.cookie_secure)
             .field("allow_private_upstream", &self.allow_private_upstream)
             .field("dist_dir", &self.dist_dir)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("max_user_inflight", &self.max_user_inflight)
+            .field("inflight_reserve_nano_usd", &self.inflight_reserve_nano_usd)
+            .field("log_retention_days", &self.log_retention_days)
             .finish()
     }
 }
@@ -189,6 +364,20 @@ impl AppConfig {
     pub fn from_cli_args(args: CliArgs) -> Result<Self, ConfigError> {
         let admin_path = normalize_admin_path(&args.admin_path)?;
         let master_key = parse_master_key(args.master_key.as_deref(), args.dev)?;
+        let trusted_proxies = parse_trusted_proxies(args.trusted_proxies.as_deref())?;
+        if !(1..=1_024).contains(&args.max_user_inflight) {
+            return Err(ConfigError::InvalidMaxUserInflight(args.max_user_inflight));
+        }
+        if !(0..=1_000_000_000_000).contains(&args.inflight_reserve_nano_usd) {
+            return Err(ConfigError::InvalidInflightReserveNanoUsd(
+                args.inflight_reserve_nano_usd,
+            ));
+        }
+        if args.log_retention_days > 3_650 {
+            return Err(ConfigError::InvalidLogRetentionDays(
+                args.log_retention_days,
+            ));
+        }
         let cookie_secure = args.cookie_secure.unwrap_or(!args.dev);
 
         let admin_email = non_empty_trimmed(args.admin_email).or_else(|| {
@@ -217,6 +406,10 @@ impl AppConfig {
             cookie_secure,
             allow_private_upstream: args.allow_private_upstream,
             dist_dir: args.dist_dir,
+            trusted_proxies,
+            max_user_inflight: args.max_user_inflight,
+            inflight_reserve_nano_usd: args.inflight_reserve_nano_usd,
+            log_retention_days: args.log_retention_days,
         })
     }
 
@@ -242,6 +435,22 @@ impl AppConfig {
             }
         }
     }
+}
+
+fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<IpCidr>, ConfigError> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in s.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::InvalidTrustedProxy(String::new()));
+        }
+        let cidr = IpCidr::parse(trimmed).map_err(ConfigError::InvalidTrustedProxy)?;
+        out.push(cidr);
+    }
+    Ok(out)
 }
 
 pub fn normalize_admin_path(raw: &str) -> Result<String, ConfigError> {
@@ -402,6 +611,10 @@ mod tests {
             cookie_secure: None,
             allow_private_upstream: false,
             dist_dir: None,
+            trusted_proxies: None,
+            max_user_inflight: 16,
+            inflight_reserve_nano_usd: 10_000_000,
+            log_retention_days: 30,
         }
     }
 
@@ -552,5 +765,80 @@ mod tests {
         let dbg_str = format!("{cfg:?}");
         assert!(dbg_str.contains("[REDACTED]"));
         assert!(!dbg_str.contains(&admin.password));
+    }
+
+    #[test]
+    fn parses_ip_cidr_and_validates_stage1_runtime_guard_bounds() {
+        let cidr_v4 = IpCidr::parse("10.0.0.0/8").unwrap();
+        assert!(cidr_v4.contains("10.1.2.3".parse().unwrap()));
+        assert!(cidr_v4.contains("::ffff:10.0.0.5".parse().unwrap()));
+        assert!(!cidr_v4.contains("11.0.0.1".parse().unwrap()));
+
+        let single_loopback = IpCidr::parse("127.0.0.1").unwrap();
+        assert!(single_loopback.contains("127.0.0.1".parse().unwrap()));
+        assert!(single_loopback.contains("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!single_loopback.contains("127.0.0.2".parse().unwrap()));
+
+        let cidr_172 = IpCidr::parse("172.16.0.0/12").unwrap();
+        assert!(cidr_172.contains("172.31.255.254".parse().unwrap()));
+        assert!(!cidr_172.contains("172.32.0.1".parse().unwrap()));
+
+        let cidr_v6 = IpCidr::parse("fc00::/7").unwrap();
+        assert!(cidr_v6.contains("fd12:3456::1".parse().unwrap()));
+        assert!(!cidr_v6.contains("2001:db8::1".parse().unwrap()));
+
+        let single_v6 = IpCidr::parse("::1").unwrap();
+        assert!(single_v6.contains("::1".parse().unwrap()));
+
+        for bad in [
+            "",
+            "not-an-ip",
+            "10.0.0.1/33",
+            "::1/129",
+            "10.0.0.1/abc",
+            "10.0.0.1/8/16",
+        ] {
+            assert!(
+                IpCidr::parse(bad).is_err(),
+                "expected '{bad}' to fail IpCidr::parse"
+            );
+        }
+
+        let mut bad_proxy_args = prod_base_args();
+        bad_proxy_args.trusted_proxies = Some("127.0.0.1/8, invalid-cidr".to_string());
+        assert_eq!(
+            AppConfig::from_cli_args(bad_proxy_args).unwrap_err(),
+            ConfigError::InvalidTrustedProxy("invalid-cidr".to_string())
+        );
+
+        let mut ok_proxy_args = prod_base_args();
+        ok_proxy_args.trusted_proxies = Some(" 127.0.0.1/8 , ::1 , 10.0.0.0/8 ".to_string());
+        let ok_cfg = AppConfig::from_cli_args(ok_proxy_args).unwrap();
+        assert_eq!(ok_cfg.trusted_proxies.len(), 3);
+
+        for bad_inflight in [0_usize, 1025] {
+            let mut a = prod_base_args();
+            a.max_user_inflight = bad_inflight;
+            assert_eq!(
+                AppConfig::from_cli_args(a).unwrap_err(),
+                ConfigError::InvalidMaxUserInflight(bad_inflight)
+            );
+        }
+
+        for bad_reserve in [-1_i64, 1_000_000_000_001] {
+            let mut a = prod_base_args();
+            a.inflight_reserve_nano_usd = bad_reserve;
+            assert_eq!(
+                AppConfig::from_cli_args(a).unwrap_err(),
+                ConfigError::InvalidInflightReserveNanoUsd(bad_reserve)
+            );
+        }
+
+        let mut bad_ret = prod_base_args();
+        bad_ret.log_retention_days = 3651;
+        assert_eq!(
+            AppConfig::from_cli_args(bad_ret).unwrap_err(),
+            ConfigError::InvalidLogRetentionDays(3651)
+        );
     }
 }

@@ -44,6 +44,7 @@ async fn spawn_app(dir: &TempDir, dev: bool, allow_private_upstream: bool) -> Te
         cookie_secure: Some(false),
         allow_private_upstream,
         dist_dir: None,
+        ..CliArgs::default()
     };
 
     let config = AppConfig::from_cli_args(args).unwrap();

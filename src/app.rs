@@ -1,14 +1,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::extract::{OriginalUri, State};
-use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use tokio::sync::broadcast;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::request_id::{
     MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
 };
@@ -31,6 +33,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub auth_limiter: crate::features::auth::AuthRateLimiter,
     pub rate_limiter: crate::features::keys::KeyRateLimiter,
+    pub inflight_limiter: crate::features::keys::UserInFlightLimiter,
     pub router_state: crate::features::channels::ChannelRouterState,
     pub live_hub: crate::features::observability::LiveTrafficHub,
     pub shutting_down: Arc<AtomicBool>,
@@ -48,6 +51,7 @@ impl AppState {
             http_client,
             auth_limiter: crate::features::auth::AuthRateLimiter::new(),
             rate_limiter: crate::features::keys::KeyRateLimiter::new(),
+            inflight_limiter: crate::features::keys::UserInFlightLimiter::new(),
             router_state: crate::features::channels::ChannelRouterState::new(),
             live_hub: crate::features::observability::LiveTrafficHub::new(),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -179,10 +183,26 @@ fn control_plane_api_router() -> Router<AppState> {
 }
 
 fn data_plane_v1_router() -> Router<AppState> {
-    // Slice 5 mounts `/models` and `/chat/completions` here.
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("x-requested-with"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("x-request-id"),
+            header::RETRY_AFTER,
+            header::CONTENT_TYPE,
+        ])
+        .max_age(Duration::from_secs(86_400));
+
     Router::new()
         .merge(crate::features::proxy::router())
         .fallback(v1_not_found_handler)
+        .layer(cors)
 }
 
 async fn scope_request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
@@ -220,4 +240,104 @@ pub fn build_app_with_spa(state: AppState, spa: EmbeddedSpa) -> Router {
         ]))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(PilotMakeRequestId))
+}
+
+const MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(30);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const MAINTENANCE_BATCH_LIMIT: u32 = 500;
+const MAINTENANCE_MAX_BATCHES_PER_CYCLE: usize = 10;
+const MAINTENANCE_INTER_BATCH_YIELD: Duration = Duration::from_millis(50);
+const MS_PER_DAY: i64 = 86_400_000;
+
+pub async fn run_maintenance_cycle(
+    state: &AppState,
+    now_ms: i64,
+) -> Result<(u64, u64), crate::shared::error::ApiError> {
+    let mut total_sessions = 0_u64;
+    for batch_idx in 0..MAINTENANCE_MAX_BATCHES_PER_CYCLE {
+        if state.is_shutting_down() {
+            break;
+        }
+        let deleted = crate::features::auth::prune_expired_sessions_batch(
+            &state.db,
+            now_ms,
+            MAINTENANCE_BATCH_LIMIT,
+        )
+        .await?;
+        total_sessions = total_sessions.saturating_add(deleted);
+        if deleted < u64::from(MAINTENANCE_BATCH_LIMIT) {
+            break;
+        }
+        if batch_idx + 1 < MAINTENANCE_MAX_BATCHES_PER_CYCLE && !state.is_shutting_down() {
+            tokio::time::sleep(MAINTENANCE_INTER_BATCH_YIELD).await;
+        }
+    }
+
+    let mut total_logs = 0_u64;
+    let retention_days = state.config.log_retention_days;
+    if retention_days > 0 {
+        let retention_ms = i64::from(retention_days).saturating_mul(MS_PER_DAY);
+        let cutoff_ms = now_ms.saturating_sub(retention_ms);
+        for batch_idx in 0..MAINTENANCE_MAX_BATCHES_PER_CYCLE {
+            if state.is_shutting_down() {
+                break;
+            }
+            let deleted = crate::features::observability::prune_expired_usage_logs_batch(
+                &state.db,
+                cutoff_ms,
+                MAINTENANCE_BATCH_LIMIT,
+            )
+            .await?;
+            total_logs = total_logs.saturating_add(deleted);
+            if deleted < u64::from(MAINTENANCE_BATCH_LIMIT) {
+                break;
+            }
+            if batch_idx + 1 < MAINTENANCE_MAX_BATCHES_PER_CYCLE && !state.is_shutting_down() {
+                tokio::time::sleep(MAINTENANCE_INTER_BATCH_YIELD).await;
+            }
+        }
+    }
+
+    Ok((total_sessions, total_logs))
+}
+
+pub fn spawn_maintenance_worker(state: AppState) -> tokio::task::JoinHandle<()> {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    tokio::spawn(async move {
+        if state.is_shutting_down() {
+            return;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(MAINTENANCE_INITIAL_DELAY) => {}
+            _ = shutdown_rx.recv() => return,
+        }
+
+        loop {
+            if state.is_shutting_down() {
+                break;
+            }
+            match run_maintenance_cycle(&state, now_ms()).await {
+                Ok((sessions_pruned, logs_pruned)) if sessions_pruned > 0 || logs_pruned > 0 => {
+                    tracing::info!(
+                        sessions_pruned,
+                        logs_pruned,
+                        "sqlite background maintenance pruned expired rows"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err.message,
+                        "sqlite background maintenance cycle reported an error"
+                    );
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
+                _ = shutdown_rx.recv() => break,
+            }
+        }
+    })
 }

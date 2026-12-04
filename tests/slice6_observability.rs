@@ -46,6 +46,7 @@ async fn spawn_harness(dir: &TempDir, db_label: &str) -> TestHarness {
         cookie_secure: Some(false),
         allow_private_upstream: false,
         dist_dir: None,
+        ..CliArgs::default()
     };
 
     let config = AppConfig::from_cli_args(args).unwrap();

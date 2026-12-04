@@ -8,7 +8,7 @@ mod repo;
 
 pub use domain::{UserRole, UserStatus};
 pub use http::{AdminUser, AuthRejection, AuthUser, router, verify_csrf_headers};
-pub use limiter::{AuthRateLimiter, REDEEM_USER_RPM};
+pub use limiter::{AuthRateLimiter, REDEEM_USER_RPM, extract_client_ip_key};
 pub use repo::BootstrapError;
 
 use sqlx::{SqliteConnection, SqlitePool};
@@ -16,6 +16,14 @@ use sqlx::{SqliteConnection, SqlitePool};
 use crate::shared::config::AppConfig;
 use crate::shared::db::DbPools;
 use crate::shared::error::ApiError;
+
+pub async fn prune_expired_sessions_batch(
+    db: &DbPools,
+    now_ms: i64,
+    batch_limit: u32,
+) -> Result<u64, ApiError> {
+    repo::prune_expired_sessions_batch(db, now_ms, batch_limit).await
+}
 
 pub async fn ensure_bootstrap_accounts(
     config: &AppConfig,

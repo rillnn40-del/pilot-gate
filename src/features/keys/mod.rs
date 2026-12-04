@@ -7,7 +7,7 @@ mod limiter;
 mod repo;
 
 pub use http::router;
-pub use limiter::KeyRateLimiter;
+pub use limiter::{InFlightPermit, InFlightRejection, KeyRateLimiter, UserInFlightLimiter};
 pub use repo::VirtualKeyDto;
 
 use std::collections::HashMap;

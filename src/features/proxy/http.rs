@@ -31,7 +31,8 @@ use crate::app::AppState;
 use crate::features::auth::{self, UserStatus};
 use crate::features::channels::{self, ModelPricingDto};
 use crate::features::keys::{
-    self, AuthenticatedVirtualKey, QuotaRejection, check_two_tier_quota, is_model_allowed,
+    self, AuthenticatedVirtualKey, InFlightPermit, InFlightRejection, QuotaRejection,
+    check_two_tier_quota, is_model_allowed,
 };
 use crate::shared::error::{
     ApiError, OpenAiError, extract_request_id, generate_request_id, now_ms,
@@ -235,6 +236,19 @@ pub(super) async fn chat_completions_handler(
         return quota_err.into_openai_error().into_response();
     }
 
+    let inflight_permit = match state.inflight_limiter.try_acquire(
+        &vkey.user_id,
+        &vkey.id,
+        balance_nano_usd,
+        vkey.quota_limit_nano_usd,
+        vkey.quota_used_nano_usd,
+        state.config.max_user_inflight,
+        state.config.inflight_reserve_nano_usd,
+    ) {
+        Ok(permit) => permit,
+        Err(rej) => return rej.into_openai_error().into_response(),
+    };
+
     // Parse & validate OpenAI request JSON (mapping > 8 MiB rejections to OpenAI JSON 413)
     let body = match body {
         Ok(b) => b,
@@ -395,6 +409,7 @@ pub(super) async fn chat_completions_handler(
                 },
             )
             .await;
+            drop(inflight_permit);
 
             if let Err(err) = settle_res {
                 tracing::error!(error = %err.message, "non-stream settlement failed");
@@ -437,7 +452,8 @@ pub(super) async fn chat_completions_handler(
                 request_started,
             };
 
-            let settling_stream = SettlingByteStream::new(state, stream_ctx, first_chunk, rest);
+            let settling_stream =
+                SettlingByteStream::new(state, stream_ctx, inflight_permit, first_chunk, rest);
 
             let mut resp = Response::new(Body::from_stream(settling_stream));
             *resp.status_mut() = StatusCode::OK;
@@ -467,6 +483,7 @@ pub(super) async fn chat_completions_handler(
 struct PlaygroundActiveStream {
     state: AppState,
     ctx: Option<StreamSettlementContext>,
+    inflight_permit: Option<InFlightPermit>,
     ttft_ms: i64,
     pending_events: VecDeque<PlaygroundStreamEvent>,
     terminal_error: Option<PlaygroundStreamEvent>,
@@ -480,6 +497,7 @@ impl PlaygroundActiveStream {
     fn new(
         state: AppState,
         ctx: StreamSettlementContext,
+        inflight_permit: InFlightPermit,
         meta_event: PlaygroundStreamEvent,
         first_chunk: Bytes,
         rest: BoxByteStream,
@@ -498,6 +516,7 @@ impl PlaygroundActiveStream {
         Self {
             state,
             ctx: Some(ctx),
+            inflight_permit: Some(inflight_permit),
             ttft_ms,
             pending_events,
             terminal_error: None,
@@ -521,6 +540,7 @@ impl PlaygroundActiveStream {
             self.pending_events
                 .push_back(delta_to_playground_event(delta));
         }
+        let permit = self.inflight_permit.take();
 
         let ctx = self.ctx.take()?;
         let duration_ms = elapsed_ms(ctx.request_started);
@@ -547,10 +567,13 @@ impl PlaygroundActiveStream {
 
         let state = self.state.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            drop(permit);
             return None;
         };
         Some(rt.spawn(async move {
-            let outcome = settle_completed_request(&state, input).await?;
+            let res = settle_completed_request(&state, input).await;
+            drop(permit);
+            let outcome = res?;
             Ok((outcome, duration_ms))
         }))
     }
@@ -758,6 +781,45 @@ pub(crate) fn execute_playground_completion(
             return single_meta_and_error_stream(meta, 429, "INSUFFICIENT_QUOTA", msg, None);
         }
 
+        let inflight_permit = match state.inflight_limiter.try_acquire(
+            &vkey.user_id,
+            &vkey.id,
+            balance_nano_usd,
+            vkey.quota_limit_nano_usd,
+            vkey.quota_used_nano_usd,
+            state.config.max_user_inflight,
+            state.config.inflight_reserve_nano_usd,
+        ) {
+            Ok(permit) => permit,
+            Err(InFlightRejection::TooManyConcurrentRequests) => {
+                return single_meta_and_error_stream(
+                    meta,
+                    429,
+                    "RATE_LIMITED",
+                    "Too many concurrent in-flight requests for this account",
+                    Some(1),
+                );
+            }
+            Err(InFlightRejection::InsufficientWalletBalance) => {
+                return single_meta_and_error_stream(
+                    meta,
+                    429,
+                    "INSUFFICIENT_QUOTA",
+                    "Insufficient wallet balance to cover concurrent in-flight requests",
+                    None,
+                );
+            }
+            Err(InFlightRejection::InsufficientVirtualKeyQuota) => {
+                return single_meta_and_error_stream(
+                    meta,
+                    429,
+                    "INSUFFICIENT_QUOTA",
+                    "Virtual key quota insufficient to cover concurrent in-flight requests",
+                    None,
+                );
+            }
+        };
+
         // 2. Allowlist & model pricing check
         if !is_model_allowed(&vkey.allowed_models, &logical_model) {
             return single_meta_and_error_stream(
@@ -927,6 +989,7 @@ pub(crate) fn execute_playground_completion(
                     },
                 )
                 .await;
+                drop(inflight_permit);
 
                 match settle_res {
                     Ok(outcome) => {
@@ -979,6 +1042,7 @@ pub(crate) fn execute_playground_completion(
                 let pg_stream: PlaygroundEventStream = Box::pin(PlaygroundActiveStream::new(
                     state,
                     ctx,
+                    inflight_permit,
                     meta,
                     first_chunk,
                     rest,

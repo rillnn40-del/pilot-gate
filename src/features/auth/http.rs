@@ -13,7 +13,7 @@ use super::domain::{
     utc_day_start_ms, validate_display_name, validate_password_length, verify_csrf_token,
     verify_same_origin,
 };
-use super::limiter::{LOGIN_ACCOUNT_RPM, LOGIN_IP_RPM, REGISTER_IP_RPM, extract_peer_key};
+use super::limiter::{LOGIN_ACCOUNT_RPM, LOGIN_IP_RPM, REGISTER_IP_RPM, extract_client_ip_key};
 use super::repo::{self, SESSION_COOKIE_MAX_AGE_SECS, SESSION_COOKIE_NAME};
 use crate::app::AppState;
 use crate::features::channels::{self, AvailableModelDto};
@@ -356,7 +356,7 @@ async fn login_handler(
     }
 
     let normalized_email = trimmed_email.to_ascii_lowercase();
-    let peer_ip = extract_peer_key(&extensions);
+    let peer_ip = extract_client_ip_key(&extensions, &headers, &state.config.trusted_proxies);
     state.auth_limiter.consume_api(
         &format!("login:ip:{peer_ip}"),
         LOGIN_IP_RPM,
@@ -434,7 +434,10 @@ async fn register_handler(
     verify_csrf_headers(&method, &headers, None)?;
 
     let reg_limit_msg = "too many registration attempts from this IP, please try again later";
-    let reg_key = format!("register:ip:{}", extract_peer_key(&extensions));
+    let reg_key = format!(
+        "register:ip:{}",
+        extract_client_ip_key(&extensions, &headers, &state.config.trusted_proxies)
+    );
     state
         .auth_limiter
         .peek_api(&reg_key, REGISTER_IP_RPM, reg_limit_msg)?;

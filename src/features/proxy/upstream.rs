@@ -21,6 +21,7 @@ use super::mock_upstream::{
 use super::settlement::{SettlementInput, settle_completed_request};
 use crate::app::AppState;
 use crate::features::channels::{self, UpstreamCandidate};
+use crate::features::keys::InFlightPermit;
 use crate::shared::error::{OpenAiError, now_ms};
 use crate::shared::ssrf;
 
@@ -158,13 +159,13 @@ async fn execute_single_candidate(
     outbound_body: Vec<u8>,
     is_stream: bool,
 ) -> Result<UpstreamAttemptSuccess, UpstreamAttemptError> {
-    // 1. Always validate URL and resolve DNS against SSRF / DNS Rebinding BEFORE opening sockets
-    let resolved = ssrf::resolve_and_validate_upstream_url(
+    // 1. Synchronously validate URL scheme, credentials, blacklists, and IP literals (zero DNS I/O);
+    //    domain DNS resolution and DNS-rebinding defense run once per TCP socket inside `SsrfSafeDnsResolver`.
+    let normalized_url = ssrf::validate_upstream_url(
         &candidate.base_url,
         state.config.allow_private_upstream,
         state.config.dev,
     )
-    .await
     .map_err(|ssrf_err| {
         UpstreamAttemptError::security_blocked(redact_upstream_error_with_secret(
             &ssrf_err.to_string(),
@@ -172,15 +173,12 @@ async fn execute_single_candidate(
         ))
     })?;
 
-    if resolved.normalized_url.starts_with("mock://") {
+    if normalized_url.starts_with("mock://") {
         return execute_mock_candidate(state.config.dev, candidate, &outbound_body, is_stream)
             .await;
     }
 
-    let endpoint_url = format!(
-        "{}/chat/completions",
-        resolved.normalized_url.trim_end_matches('/')
-    );
+    let endpoint_url = format!("{}/chat/completions", normalized_url.trim_end_matches('/'));
     let timeout_dur = Duration::from_millis(
         u64::try_from(candidate.timeout_ms.clamp(1_000, 300_000)).unwrap_or(30_000),
     );
@@ -208,6 +206,14 @@ async fn execute_single_candidate(
     let resp = match tokio::time::timeout(timeout_dur, send_fut).await {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
+            if let Some(ssrf_err) = ssrf::contains_ssrf_error(&err) {
+                return Err(UpstreamAttemptError::security_blocked(
+                    redact_upstream_error_with_secret(
+                        &ssrf_err.to_string(),
+                        Some(candidate.api_key.expose_secret()),
+                    ),
+                ));
+            }
             let status_code = err.status().map(|s| s.as_u16());
             let safe_err = err.without_url();
             let admin_summary = redact_upstream_error_with_secret(
@@ -404,6 +410,7 @@ pub(super) async fn dispatch_with_failover(
 pub(super) struct SettlingByteStream {
     state: AppState,
     ctx: Option<StreamSettlementContext>,
+    inflight_permit: Option<InFlightPermit>,
     first_chunk: Option<Bytes>,
     upstream: Option<BoxByteStream>,
     accumulator: SseUsageAccumulator,
@@ -415,12 +422,14 @@ impl SettlingByteStream {
     pub(super) fn new(
         state: AppState,
         ctx: StreamSettlementContext,
+        inflight_permit: InFlightPermit,
         first_chunk: Bytes,
         rest: BoxByteStream,
     ) -> Self {
         Self {
             state,
             ctx: Some(ctx),
+            inflight_permit: Some(inflight_permit),
             first_chunk: (!first_chunk.is_empty()).then_some(first_chunk),
             upstream: Some(rest),
             accumulator: SseUsageAccumulator::new(),
@@ -436,6 +445,7 @@ impl SettlingByteStream {
         self.settled = true;
         self.upstream = None;
         let _ = self.accumulator.finish();
+        let permit = self.inflight_permit.take();
 
         let ctx = self.ctx.take()?;
         let input = SettlementInput {
@@ -461,10 +471,13 @@ impl SettlingByteStream {
 
         let state = self.state.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            drop(permit);
             return None;
         };
         Some(rt.spawn(async move {
-            if let Err(err) = settle_completed_request(&state, input).await {
+            let res = settle_completed_request(&state, input).await;
+            drop(permit);
+            if let Err(err) = res {
                 tracing::error!(error = %err.message, "post-stream atomic settlement failed");
             }
         }))

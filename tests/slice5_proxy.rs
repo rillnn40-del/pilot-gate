@@ -61,6 +61,7 @@ async fn spawn_harness(
         cookie_secure: Some(false),
         allow_private_upstream,
         dist_dir: None,
+        ..CliArgs::default()
     };
 
     let config = AppConfig::from_cli_args(args).unwrap();
