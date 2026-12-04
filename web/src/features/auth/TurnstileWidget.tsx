@@ -203,12 +203,15 @@ function TurnstileWidgetBody({
   return (
     <div className="flex flex-col gap-1.5" aria-label="人机验证">
       <div
-        ref={containerRef}
         data-testid="turnstile-container"
-        className="flex min-h-[65px] w-full items-center justify-center rounded-md bg-sunken/60"
+        className="relative flex min-h-[65px] w-full items-center justify-center rounded-md bg-sunken/60"
       >
+        <div ref={containerRef} className="w-full" />
         {widgetState === "loading" && (
-          <span className="text-xs text-muted-foreground" role="status">
+          <span
+            className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground"
+            role="status"
+          >
             正在加载安全验证…
           </span>
         )}

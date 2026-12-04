@@ -220,4 +220,69 @@ test.describe("Slice 1 Auth & AppShell — 登录/邀请码开户、常驻壳层
     await expect(page).toHaveURL(/\/console\/playground$/);
     await expect(dialog).toBeHidden();
   });
+
+  test("Turnstile 启用时渲染、切 Tab 与切主题绝不触发 React removeChild 冲突", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.addInitScript(() => {
+      let seq = 0;
+      (
+        window as unknown as {
+          turnstile?: {
+            render: (
+              el: HTMLElement,
+              opts: { action: string; theme: string; callback: (tok: string) => void },
+            ) => string;
+            reset: (id: string) => void;
+            remove: (id: string) => void;
+          };
+        }
+      ).turnstile = {
+        render(el, opts) {
+          seq += 1;
+          const id = `mock-widget-${seq}`;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.testid = "mock-turnstile-verify";
+          btn.textContent = `verify:${opts.action}:${opts.theme}`;
+          btn.addEventListener("click", () => opts.callback(`tok_${opts.action}_${seq}`));
+          el.appendChild(btn);
+          return id;
+        },
+        reset() {},
+        remove() {},
+      };
+    });
+
+    await page.route("**/console/", async (route) => {
+      const response = await route.fetch();
+      const html = (await response.text()).replace(
+        'content="__TURNSTILE_SITE_KEY__"',
+        'content="0x4AAAAAAA_E2ETestKey"',
+      );
+      await route.fulfill({ response, body: html });
+    });
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/console/");
+    await page.getByRole("button", { name: "退出登录" }).click();
+
+    await expect(page.getByRole("heading", { name: "登录控制台" })).toBeVisible();
+    await expect(page.getByTestId("mock-turnstile-verify")).toBeVisible();
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeDisabled();
+
+    // 完成验证后按钮恢复可点击
+    await page.getByTestId("mock-turnstile-verify").click();
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeEnabled();
+
+    // 切换注册 Tab 与主题，验证反复挂载/卸载零 removeChild 报错
+    await page.getByRole("radio", { name: "凭邀请码开户" }).click();
+    await expect(page.getByTestId("mock-turnstile-verify")).toContainText("verify:register:");
+    await page.getByRole("radio", { name: "暖黑深色主题" }).click();
+    await expect(page.getByTestId("mock-turnstile-verify")).toContainText("verify:register:dark");
+    expect(pageErrors).toEqual([]);
+  });
 });
