@@ -41,6 +41,7 @@ function makeChannel(overrides: Partial<ChannelDto> = {}): ChannelDto {
     priority: 1,
     weight: 100,
     enabled: true,
+    injectIncludeUsage: true,
     modelMap: {
       "gpt-4o": "gpt-4o-2024-11-20",
     },

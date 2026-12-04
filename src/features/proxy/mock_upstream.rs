@@ -12,7 +12,7 @@ use futures_util::{Stream, stream};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::domain::extract_prompt_text_bytes;
+use super::domain::{extract_embeddings_input_bytes, extract_prompt_text_bytes};
 use crate::features::channels::UpstreamCandidate;
 use crate::shared::error::now_ms;
 use crate::shared::money::estimate_tokens_from_bytes;
@@ -98,6 +98,12 @@ pub(super) enum UpstreamAttemptSuccess {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MockEndpoint {
+    ChatCompletions { is_stream: bool },
+    Embeddings,
+}
+
 #[derive(Debug, Default)]
 struct MockQueryOptions {
     ttft_ms: Option<u64>,
@@ -107,6 +113,7 @@ struct MockQueryOptions {
     status: Option<u16>,
     reasoning: Option<bool>,
     prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     completion_tokens: Option<u64>,
 }
 
@@ -126,6 +133,7 @@ fn parse_mock_query(parsed: &Url) -> MockQueryOptions {
                 ));
             }
             "prompt_tokens" => opts.prompt_tokens = v.parse::<u64>().ok(),
+            "cached_tokens" => opts.cached_tokens = v.parse::<u64>().ok(),
             "completion_tokens" => opts.completion_tokens = v.parse::<u64>().ok(),
             _ => {}
         }
@@ -148,7 +156,7 @@ pub(super) async fn execute_mock_candidate(
     dev_enabled: bool,
     candidate: &UpstreamCandidate,
     outbound_body: &[u8],
-    is_stream: bool,
+    endpoint: MockEndpoint,
 ) -> Result<UpstreamAttemptSuccess, UpstreamAttemptError> {
     if !dev_enabled {
         return Err(UpstreamAttemptError::security_blocked(
@@ -254,6 +262,72 @@ pub(super) async fn execute_mock_candidate(
         .and_then(Value::as_str)
         .unwrap_or(&candidate.upstream_model)
         .to_string();
+
+    if endpoint == MockEndpoint::Embeddings {
+        if host == "drop-midstream" {
+            return Err(UpstreamAttemptError::provider_failure(
+                Some(502),
+                None,
+                "mock://drop-midstream aborted embeddings response".to_string(),
+            ));
+        }
+
+        let input_val = req_json.get("input").cloned().unwrap_or(Value::Null);
+        let input_bytes = extract_embeddings_input_bytes(&input_val).unwrap_or(8);
+        let item_count = match &input_val {
+            Value::Array(arr) if arr.iter().all(|v| v.is_string() || v.is_array()) => {
+                arr.len().max(1)
+            }
+            _ => 1,
+        };
+        let prompt_tokens = query
+            .prompt_tokens
+            .unwrap_or_else(|| estimate_tokens_from_bytes(input_bytes).max(1));
+
+        let data: Vec<Value> = (0..item_count)
+            .map(|idx| {
+                let shift = (idx as f64) * 0.01;
+                json!({
+                    "object": "embedding",
+                    "index": idx,
+                    "embedding": [
+                        0.125 + shift,
+                        -0.25,
+                        0.375,
+                        -0.5,
+                        0.625,
+                        -0.75,
+                        0.875,
+                        -0.125 - shift
+                    ]
+                })
+            })
+            .collect();
+
+        let mut resp_obj = json!({
+            "object": "list",
+            "data": data,
+            "model": upstream_model,
+        });
+        if host != "no-usage"
+            && let Some(map) = resp_obj.as_object_mut()
+        {
+            map.insert(
+                "usage".to_string(),
+                json!({
+                    "prompt_tokens": prompt_tokens,
+                    "total_tokens": prompt_tokens
+                }),
+            );
+        }
+
+        return Ok(UpstreamAttemptSuccess::NonStream {
+            body: Bytes::from(resp_obj.to_string()),
+            ttft_ms: elapsed_ms(started),
+        });
+    }
+
+    let is_stream = matches!(endpoint, MockEndpoint::ChatCompletions { is_stream: true });
     let include_usage = req_json
         .get("stream_options")
         .and_then(|so| so.get("include_usage"))
@@ -275,6 +349,7 @@ pub(super) async fn execute_mock_candidate(
     let prompt_tokens = query
         .prompt_tokens
         .unwrap_or_else(|| estimate_tokens_from_bytes(prompt_bytes).max(4));
+    let cached_tokens_opt = query.cached_tokens.map(|ct| ct.min(prompt_tokens));
 
     if !is_stream {
         if host == "drop-midstream" {
@@ -317,14 +392,20 @@ pub(super) async fn execute_mock_candidate(
         if host != "no-usage"
             && let Some(map) = resp_obj.as_object_mut()
         {
-            map.insert(
-                "usage".to_string(),
-                json!({
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens.saturating_add(completion_tokens)
-                }),
-            );
+            let mut usage_obj = json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+            });
+            if let Some(ct) = cached_tokens_opt
+                && let Some(u_map) = usage_obj.as_object_mut()
+            {
+                u_map.insert(
+                    "prompt_tokens_details".to_string(),
+                    json!({ "cached_tokens": ct }),
+                );
+            }
+            map.insert("usage".to_string(), usage_obj);
         }
 
         let body = Bytes::from(resp_obj.to_string());
@@ -438,17 +519,26 @@ pub(super) async fn execute_mock_candidate(
             let completion_tokens = query
                 .completion_tokens
                 .unwrap_or_else(|| estimate_tokens_from_bytes(total_emitted_bytes).max(6));
+            let mut usage_obj = json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+            });
+            if let Some(ct) = cached_tokens_opt
+                && let Some(u_map) = usage_obj.as_object_mut()
+            {
+                u_map.insert(
+                    "prompt_tokens_details".to_string(),
+                    json!({ "cached_tokens": ct }),
+                );
+            }
             planned_items.push_back(Ok(format_sse_data(&json!({
                 "id": completion_id,
                 "object": "chat.completion.chunk",
                 "created": created_sec,
                 "model": upstream_model,
                 "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens.saturating_add(completion_tokens)
-                }
+                "usage": usage_obj
             }))));
         }
 

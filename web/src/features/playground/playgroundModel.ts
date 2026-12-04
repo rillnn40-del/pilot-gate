@@ -530,6 +530,10 @@ export function decodePlaygroundSseFrame(item: RawSseItem): DecodedPlaygroundFra
           ttftMs: typeof obj.ttftMs === "number" ? obj.ttftMs : 0,
           durationMs: obj.durationMs,
           promptTokens: obj.promptTokens,
+          cachedTokens:
+            typeof obj.cachedTokens === "number" && Number.isFinite(obj.cachedTokens)
+              ? Math.max(0, Math.trunc(obj.cachedTokens))
+              : 0,
           completionTokens: obj.completionTokens,
           isEstimatedUsage: Boolean(obj.isEstimatedUsage),
           costNanoUsd: obj.costNanoUsd,
@@ -599,10 +603,14 @@ export function buildMetadataCapsules(state: PlaygroundRunState): MetadataCapsul
 
   if (m && isFiniteNonNeg(m.promptTokens) && isFiniteNonNeg(m.completionTokens)) {
     const modeTag = m.isEstimatedUsage ? "兜底估算" : "精确统计";
+    const cachedSuffix =
+      isFiniteNonNeg(m.cachedTokens) && m.cachedTokens > 0
+        ? ` · 缓存 ${formatInteger(m.cachedTokens)}`
+        : "";
     capsules.push({
       id: "tokens",
       label: "Tokens",
-      value: `入 ${formatInteger(m.promptTokens)} / 出 ${formatInteger(m.completionTokens)}（${modeTag}）`,
+      value: `入 ${formatInteger(m.promptTokens)}${cachedSuffix} / 出 ${formatInteger(m.completionTokens)}（${modeTag}）`,
       tone: m.isEstimatedUsage ? "warn" : "default",
     });
   }
@@ -754,6 +762,7 @@ export function resolveModelOptionList(
       modelId: trimmed,
       displayName: `${trimmed}（自定义映射）`,
       inputNanoPer1m: 0,
+      cachedInputNanoPer1m: null,
       outputNanoPer1m: 0,
     },
     ...availableModels,

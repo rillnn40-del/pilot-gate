@@ -8,11 +8,12 @@
 
 use rand::Rng as _;
 
+use super::domain::ExactTokenUsage;
 use crate::app::AppState;
 use crate::features::observability::{LiveEventDto, NewUsageLog, RecordedLiveRequest};
 use crate::features::{auth, billing, channels, keys, observability};
 use crate::shared::error::{ApiError, now_ms};
-use crate::shared::money::{compute_usage_cost_nano_usd, estimate_tokens_from_bytes};
+use crate::shared::money::{compute_usage_cost_with_cache_nano_usd, estimate_tokens_from_bytes};
 
 #[derive(Debug, Clone)]
 pub(super) struct SettlementInput {
@@ -25,11 +26,12 @@ pub(super) struct SettlementInput {
     pub channel_key_id: String,
     pub logical_model: String,
     pub input_nano_per_1m: i64,
+    pub cached_input_nano_per_1m: Option<i64>,
     pub output_nano_per_1m: i64,
     pub is_stream: bool,
     pub prompt_bytes: usize,
     pub emitted_completion_bytes: usize,
-    pub exact_usage: Option<(u64, u64)>,
+    pub exact_usage: Option<ExactTokenUsage>,
     pub ttft_ms: i64,
     pub duration_ms: i64,
     pub failover_attempts: i64,
@@ -40,6 +42,7 @@ pub(super) struct SettlementInput {
 pub(super) struct SettlementOutcome {
     pub usage_log_id: String,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub is_estimated_usage: bool,
     pub cost_nano_usd: i64,
@@ -75,19 +78,28 @@ pub(super) async fn settle_completed_request(
     let usage_log_id = generate_usage_log_id();
     let settled_at_ms = now_ms();
 
-    let (prompt_tokens, completion_tokens, is_estimated_usage) = match input.exact_usage {
-        Some((pt, ct)) => (pt, ct, false),
-        None => (
-            estimate_tokens_from_bytes(input.prompt_bytes),
-            estimate_tokens_from_bytes(input.emitted_completion_bytes),
-            true,
-        ),
-    };
+    let (prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage) =
+        match input.exact_usage {
+            Some(u) => (
+                u.prompt_tokens,
+                u.cached_tokens.min(u.prompt_tokens),
+                u.completion_tokens,
+                false,
+            ),
+            None => (
+                estimate_tokens_from_bytes(input.prompt_bytes),
+                0,
+                estimate_tokens_from_bytes(input.emitted_completion_bytes),
+                true,
+            ),
+        };
 
-    let cost_nano_usd = compute_usage_cost_nano_usd(
+    let cost_nano_usd = compute_usage_cost_with_cache_nano_usd(
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
         input.input_nano_per_1m,
+        input.cached_input_nano_per_1m,
         input.output_nano_per_1m,
     )
     .map_err(|err| {
@@ -96,6 +108,7 @@ pub(super) async fn settle_completed_request(
     })?;
 
     let prompt_tokens_i64 = i64::try_from(prompt_tokens).unwrap_or(i64::MAX);
+    let cached_tokens_i64 = i64::try_from(cached_tokens).unwrap_or(i64::MAX);
     let completion_tokens_i64 = i64::try_from(completion_tokens).unwrap_or(i64::MAX);
     let ttft_clamped = input.ttft_ms.max(0);
     let duration_clamped = input.duration_ms.max(ttft_clamped);
@@ -158,6 +171,7 @@ pub(super) async fn settle_completed_request(
         status_code: 200,
         error_code: input.error_code,
         prompt_tokens: prompt_tokens_i64,
+        cached_tokens: cached_tokens_i64,
         completion_tokens: completion_tokens_i64,
         is_estimated_usage,
         cost_nano_usd,
@@ -188,6 +202,7 @@ pub(super) async fn settle_completed_request(
     Ok(SettlementOutcome {
         usage_log_id,
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
         is_estimated_usage,
         cost_nano_usd,
@@ -218,6 +233,7 @@ pub(super) async fn record_failed_proxy_attempt(
         status_code: input.status_code,
         error_code: Some(input.error_code),
         prompt_tokens: 0,
+        cached_tokens: 0,
         completion_tokens: 0,
         is_estimated_usage: false,
         cost_nano_usd: 0,

@@ -29,8 +29,10 @@
 
 ### 3.1 数据面：OpenAI 兼容代理与上游号池调度
 - **暴露端点**：
-  - `POST /v1/chat/completions`：完整支持非流式 JSON 与流式 SSE（`stream: true`）；流式转发时自动注入 `stream_options: {"include_usage": true}` 以获取精确 Token 统计，若上游未返回或流中途断开，按已转发内容长度兜底估算结算。
+  - `POST /v1/chat/completions`：完整支持非流式 JSON 与流式 SSE（`stream: true`）；当命中渠道开启 `inject_include_usage`（默认开启）时自动注入 `stream_options: {"include_usage": true}` 以获取精确 Token 与缓存命中统计；对拒收未知字段的旧上游可按渠道独立关闭该开关并自动回退 UTF-8 字节估算结算。
+  - `POST /v1/embeddings`：支持单条或数组 `input` 向量化转发、模型映射、故障转移与 `prompt_tokens` 定点纳美元结算。
   - `GET /v1/models`：返回当前子 Key 白名单与活跃上游渠道交集下的可用逻辑模型列表。
+  - **局部 CORS 隔离**：仅在 `/v1/*` 子树挂载无凭据（不开启 `allow_credentials`）的 CORS 预检放行，支持浏览器端直连 SDK 调用，同时保持管控面 `/console/*` 严格同源隔离。
 - **上游渠道与多 Key 号池**：
   - 单个上游渠道配置 `base_url`、模型列表及模型名映射（逻辑模型名 → 上游真实模型名）、优先级与权重，并可挂载多把真实上游 API Key 组成轮询池。
   - **首包前故障转移与冷却熔断**：请求按「优先级分层 → 同层加权/轮询选渠道 → 渠道内健康 Key 轮询」调度；在向客户端刷出首个响应字节（TTFT）前，若遇 `429`、`5xx` 或连接/首包超时，自动对当前上游 Key 标记短暂冷却并切换备选 Key/渠道重试（上限可配，如最多 3 次）；一旦流式首包已发出则不再跨渠道重试，确保 SSE 语义完整。
@@ -50,8 +52,8 @@
   - 每把子 Key 独立支持：备注名称、启用/禁用状态、过期时间、RPM（每分钟请求数）限流、允许访问的逻辑模型白名单、可选子 Key 累计消费上限。
 - **定点整数账本与两级扣费**：
   - **零浮点误差**：所有余额、配额、兑换码面额与单次扣费均以 `i64` **纳美元（nano-USD，`$1.00 = 1_000_000_000`）** 定点整数存储与运算。
-  - **模型单价目录**：管理员维护各逻辑模型的「每百万输入 Token 单价」与「每百万输出 Token 单价」。
-  - **两级额度预检与原子实扣**：请求准入时校验 `用户账户余额 > 0` 且未超 `子 Key 消费上限`；请求完成或流中断时，在单个数据库事务内原子扣减用户余额并累加子 Key 已用额度与写入调用日志。若单次大响应导致余额轻微穿透至 `<= 0`，立即拦截该账户后续一切 API 调用，免去未传 `max_tokens` 时预冻结过大金额导致的误拒。
+  - **模型单价目录与 Prompt Caching 折扣**：管理员维护各逻辑模型的「每百万输入 Token 单价」、「可选每百万缓存命中输入 Token 折扣单价（`cached_input_nano_per_1m`）」与「每百万输出 Token 单价」；当上游回报缓存命中 Token（兼容 OpenAI `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens` 及聚合网关 `cache_read_input_tokens`）且配置了折扣价时，未命中与命中部分分别按 `i128` 算术独立向上取整后相加。
+  - **两级额度预检、在途并发软水位线与原子实扣**：请求准入时校验 `用户账户余额 > 0`、未超 `子 Key 消费上限`，并通过进程内 `UserInFlightLimiter` 限制单租户最大并发在途流（默认 `16`）与多并发在途预留软水位线（首笔在途只要余额 `> 0` 即放行以保障微额可用性，第 2 笔及以上并发叠加软水位校验防微额多连接并发透支，并在单写池结算提交完成后才由 RAII 释放槽位）；请求完成或流中断时，在单个数据库事务内原子扣减用户余额并累加子 Key 已用额度与写入调用日志。
 
 ### 3.4 Web 控制台视图与对偶 SSE 契约
 - **视觉体系**：采用 `sunset-paper-ui`（落日暖纸像素风，内置暖纸浅色 + 暖黑深色双主题、五色落日渐变、像素计量组件与等宽数值对齐）。
@@ -70,8 +72,9 @@
 
 ## 4. 数据存储与安全红线
 
-- **内嵌 SQLite 治理**：单文件持久化，连接初始化强制开启四联 PRAGMA（`journal_mode = WAL`、`busy_timeout = 5000`、`synchronous = NORMAL`、`foreign_keys = ON`），分离读写池/串行化写事务防并发 `SQLITE_BUSY` 锁库。
+- **内嵌 SQLite 治理**：单文件持久化，连接初始化强制开启四联 PRAGMA（`journal_mode = WAL`、`busy_timeout = 5000`、`synchronous = NORMAL`、`foreign_keys = ON`），分离读写池/串行化写事务防并发 `SQLITE_BUSY` 锁库；内置可优雅停机的后台维护协程，按 `LIMIT 500` 小批次定期清理已过期 `sessions` 与超期 `usage_logs`（`--log-retention-days`，默认 `30` 天，`0` 为永不清理；`wallet_ledger` 财务账本永久保留绝不自动裁剪）。
 - **安全基线与防护边界**：
-  - **SSRF 防护**：校验管理员配置的上游 `base_url`，默认拦截回环地址、RFC1918 私有网段、链路本地与云元数据地址（`169.254.169.254`）及非 `http/https` 协议；提供显式启动开关（如 `--allow-private-upstream`）供受控内网对接本地 Ollama/vLLM。
+  - **SSRF 防护与单次 DNS 解析**：同步校验上游 `base_url` 协议与字面量 IP，并在 `reqwest` 连接层挂载 `SsrfSafeDnsResolver` 完成单次域名解析与连接池复用（消除应用层预解析与连接层二次解析的延时及 DNS 重绑定 TOCTOU）；默认拦截回环、RFC1918 私网、链路本地与云元数据地址（`169.254.169.254`），仅 `--allow-private-upstream` 显式放行局域网。
+  - **受信任反向代理真实 IP 提取**：默认仅信任 TCP `ConnectInfo<SocketAddr>` 对端 IP 防伪造请求头绕过登录限流；仅当对端命中显式配置的 `--trusted-proxies` CIDR 白名单时，才从右向左剥离受信任跳点提取真实客户端 IP。
   - **密钥零泄漏**：日志、错误响应与管理端详情接口严禁回显上游明文 Key、子 Key 明文、密码哈希或主密钥。
-  - **权限隔离**：严格区分 `/v1/*`（Bearer 子 Key 鉴权）、`/api/*`（普通登录态会话 + 租户归属校验防越权 IDOR）与 `/api/admin/*`（管理员角色强制门禁）。
+  - **权限隔离**：严格区分 `/v1/*`（Bearer 子 Key 鉴权 + 局部无凭据 CORS）、`/api/*`（普通登录态会话 + 租户归属校验防越权 IDOR）与 `/api/admin/*`（管理员角色强制门禁）。

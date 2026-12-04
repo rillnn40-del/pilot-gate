@@ -21,14 +21,33 @@ use crate::shared::crypto;
 use crate::shared::db::DbPools;
 use crate::shared::error::{ApiError, now_ms};
 
-const DEFAULT_SEED_MODELS: &[(&str, &str, i64, i64)] = &[
-    ("gpt-4o-mini", "GPT-4o mini", 150_000_000, 600_000_000),
-    ("gpt-4o", "GPT-4o", 2_500_000_000, 10_000_000_000),
-    ("deepseek-v3", "DeepSeek V3", 270_000_000, 1_100_000_000),
+const DEFAULT_SEED_MODELS: &[(&str, &str, i64, Option<i64>, i64)] = &[
+    (
+        "gpt-4o-mini",
+        "GPT-4o mini",
+        150_000_000,
+        Some(75_000_000),
+        600_000_000,
+    ),
+    (
+        "gpt-4o",
+        "GPT-4o",
+        2_500_000_000,
+        Some(1_250_000_000),
+        10_000_000_000,
+    ),
+    (
+        "deepseek-v3",
+        "DeepSeek V3",
+        270_000_000,
+        Some(70_000_000),
+        1_100_000_000,
+    ),
     (
         "claude-3-7-sonnet",
         "Claude 3.7 Sonnet",
         3_000_000_000,
+        None,
         15_000_000_000,
     ),
 ];
@@ -44,6 +63,8 @@ pub struct AvailableModelDto {
     pub display_name: String,
     #[serde(rename = "inputNanoPer1m")]
     pub input_nano_per_1m: i64,
+    #[serde(default, rename = "cachedInputNanoPer1m")]
+    pub cached_input_nano_per_1m: Option<i64>,
     #[serde(rename = "outputNanoPer1m")]
     pub output_nano_per_1m: i64,
 }
@@ -72,6 +93,7 @@ pub struct ChannelDto {
     pub priority: i64,
     pub weight: i64,
     pub enabled: bool,
+    pub inject_include_usage: bool,
     pub model_map: BTreeMap<String, String>,
     pub timeout_ms: i64,
     pub version: i64,
@@ -87,6 +109,8 @@ pub struct ModelPricingDto {
     pub display_name: String,
     #[serde(rename = "inputNanoPer1m")]
     pub input_nano_per_1m: i64,
+    #[serde(default, rename = "cachedInputNanoPer1m")]
+    pub cached_input_nano_per_1m: Option<i64>,
     #[serde(rename = "outputNanoPer1m")]
     pub output_nano_per_1m: i64,
     pub enabled: bool,
@@ -101,6 +125,7 @@ pub(crate) struct UpstreamCandidate {
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
+    pub inject_include_usage: bool,
     pub upstream_model: String,
     pub channel_key_id: String,
     pub channel_key_mask: String,
@@ -119,6 +144,7 @@ pub(super) struct CreateChannelParams {
     pub priority: i64,
     pub weight: i64,
     pub enabled: bool,
+    pub inject_include_usage: bool,
     pub model_map: BTreeMap<String, String>,
     pub timeout_ms: i64,
     pub initial_keys: Vec<PreparedNewKey>,
@@ -131,6 +157,7 @@ pub(super) struct UpdateChannelParams {
     pub priority: Option<i64>,
     pub weight: Option<i64>,
     pub enabled: Option<bool>,
+    pub inject_include_usage: Option<bool>,
     pub model_map: Option<BTreeMap<String, String>>,
     pub timeout_ms: Option<i64>,
 }
@@ -177,6 +204,7 @@ fn map_pricing_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelPricingDto, sql
         model_id: row.try_get("model_id")?,
         display_name: row.try_get("display_name")?,
         input_nano_per_1m: row.try_get("input_nano_per_1m")?,
+        cached_input_nano_per_1m: row.try_get("cached_input_nano_per_1m")?,
         output_nano_per_1m: row.try_get("output_nano_per_1m")?,
         enabled: enabled_int != 0,
         updated_at_ms: row.try_get("updated_at_ms")?,
@@ -188,7 +216,7 @@ async fn load_channel_in_conn(
     channel_id: &str,
 ) -> Result<Option<ChannelDto>, ApiError> {
     let maybe_ch = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, enabled, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
+        "SELECT id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
          FROM channels
          WHERE id = ?",
     )
@@ -216,6 +244,7 @@ async fn load_channel_in_conn(
     }
 
     let enabled_int: i64 = ch_row.try_get("enabled")?;
+    let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
     let model_map_json: String = ch_row.try_get("model_map_json")?;
     Ok(Some(ChannelDto {
         id: ch_row.try_get("id")?,
@@ -224,6 +253,7 @@ async fn load_channel_in_conn(
         priority: ch_row.try_get("priority")?,
         weight: ch_row.try_get("weight")?,
         enabled: enabled_int != 0,
+        inject_include_usage: inject_int != 0,
         model_map: parse_model_map_json(&model_map_json),
         timeout_ms: ch_row.try_get("timeout_ms")?,
         version: ch_row.try_get("version")?,
@@ -235,7 +265,7 @@ async fn load_channel_in_conn(
 
 pub(super) async fn list_channels(reader: &SqlitePool) -> Result<Vec<ChannelDto>, ApiError> {
     let ch_rows = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, enabled, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
+        "SELECT id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms
          FROM channels
          ORDER BY priority ASC, created_at_ms ASC, id ASC",
     )
@@ -267,6 +297,7 @@ pub(super) async fn list_channels(reader: &SqlitePool) -> Result<Vec<ChannelDto>
     for ch_row in &ch_rows {
         let id: String = ch_row.try_get("id")?;
         let enabled_int: i64 = ch_row.try_get("enabled")?;
+        let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
         let model_map_json: String = ch_row.try_get("model_map_json")?;
         let keys = keys_by_channel.remove(&id).unwrap_or_default();
         out.push(ChannelDto {
@@ -276,6 +307,7 @@ pub(super) async fn list_channels(reader: &SqlitePool) -> Result<Vec<ChannelDto>
             priority: ch_row.try_get("priority")?,
             weight: ch_row.try_get("weight")?,
             enabled: enabled_int != 0,
+            inject_include_usage: inject_int != 0,
             model_map: parse_model_map_json(&model_map_json),
             timeout_ms: ch_row.try_get("timeout_ms")?,
             version: ch_row.try_get("version")?,
@@ -295,11 +327,12 @@ pub(super) async fn create_channel(
     let channel_id = generate_entity_id("ch");
     let model_map_json = encode_model_map_json(&params.model_map)?;
     let enabled_int = i64::from(params.enabled);
+    let inject_int = i64::from(params.inject_include_usage);
 
     let mut tx = db.begin_immediate().await?;
     sqlx::query(
-        "INSERT INTO channels (id, name, base_url, priority, weight, enabled, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        "INSERT INTO channels (id, name, base_url, priority, weight, enabled, inject_include_usage, model_map_json, timeout_ms, version, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(&channel_id)
     .bind(&params.name)
@@ -307,6 +340,7 @@ pub(super) async fn create_channel(
     .bind(params.priority)
     .bind(params.weight)
     .bind(enabled_int)
+    .bind(inject_int)
     .bind(&model_map_json)
     .bind(params.timeout_ms)
     .bind(now_ms)
@@ -353,6 +387,7 @@ pub(super) async fn create_channel(
         priority: params.priority,
         weight: params.weight,
         enabled: params.enabled,
+        inject_include_usage: params.inject_include_usage,
         model_map: params.model_map,
         timeout_ms: params.timeout_ms,
         version: 1,
@@ -385,6 +420,9 @@ pub(super) async fn update_channel(
     let next_priority = params.priority.unwrap_or(existing.priority);
     let next_weight = params.weight.unwrap_or(existing.weight);
     let next_enabled = params.enabled.unwrap_or(existing.enabled);
+    let next_inject_include_usage = params
+        .inject_include_usage
+        .unwrap_or(existing.inject_include_usage);
     let next_model_map = params.model_map.unwrap_or(existing.model_map);
     let next_timeout_ms = params.timeout_ms.unwrap_or(existing.timeout_ms);
     let next_model_map_json = encode_model_map_json(&next_model_map)?;
@@ -392,7 +430,7 @@ pub(super) async fn update_channel(
 
     let res = sqlx::query(
         "UPDATE channels
-         SET name = ?, base_url = ?, priority = ?, weight = ?, enabled = ?, model_map_json = ?, timeout_ms = ?, version = ?, updated_at_ms = ?
+         SET name = ?, base_url = ?, priority = ?, weight = ?, enabled = ?, inject_include_usage = ?, model_map_json = ?, timeout_ms = ?, version = ?, updated_at_ms = ?
          WHERE id = ? AND version = ?",
     )
     .bind(&next_name)
@@ -400,6 +438,7 @@ pub(super) async fn update_channel(
     .bind(next_priority)
     .bind(next_weight)
     .bind(i64::from(next_enabled))
+    .bind(i64::from(next_inject_include_usage))
     .bind(&next_model_map_json)
     .bind(next_timeout_ms)
     .bind(next_version)
@@ -424,6 +463,7 @@ pub(super) async fn update_channel(
         priority: next_priority,
         weight: next_weight,
         enabled: next_enabled,
+        inject_include_usage: next_inject_include_usage,
         model_map: next_model_map,
         timeout_ms: next_timeout_ms,
         version: next_version,
@@ -650,7 +690,7 @@ pub(super) async fn delete_channel_key(
 
 pub(super) async fn list_pricings(reader: &SqlitePool) -> Result<Vec<ModelPricingDto>, ApiError> {
     let rows = sqlx::query(
-        "SELECT model_id, display_name, input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
+        "SELECT model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
          FROM model_pricings
          ORDER BY model_id ASC",
     )
@@ -664,11 +704,13 @@ pub(super) async fn list_pricings(reader: &SqlitePool) -> Result<Vec<ModelPricin
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn upsert_pricing(
     db: &DbPools,
     model_id: &str,
     display_name: &str,
     input_nano_per_1m: i64,
+    cached_input_nano_per_1m: Option<i64>,
     output_nano_per_1m: i64,
     enabled: bool,
     now_ms: i64,
@@ -676,11 +718,12 @@ pub(super) async fn upsert_pricing(
     let mut tx = db.begin_immediate().await?;
 
     sqlx::query(
-        "INSERT INTO model_pricings (model_id, display_name, input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO model_pricings (model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(model_id) DO UPDATE SET
              display_name = excluded.display_name,
              input_nano_per_1m = excluded.input_nano_per_1m,
+             cached_input_nano_per_1m = excluded.cached_input_nano_per_1m,
              output_nano_per_1m = excluded.output_nano_per_1m,
              enabled = excluded.enabled,
              updated_at_ms = excluded.updated_at_ms",
@@ -688,6 +731,7 @@ pub(super) async fn upsert_pricing(
     .bind(model_id)
     .bind(display_name)
     .bind(input_nano_per_1m)
+    .bind(cached_input_nano_per_1m)
     .bind(output_nano_per_1m)
     .bind(i64::from(enabled))
     .bind(now_ms)
@@ -700,6 +744,7 @@ pub(super) async fn upsert_pricing(
         model_id: model_id.to_string(),
         display_name: display_name.to_string(),
         input_nano_per_1m,
+        cached_input_nano_per_1m,
         output_nano_per_1m,
         enabled,
         updated_at_ms: now_ms,
@@ -744,7 +789,7 @@ pub(crate) async fn list_enabled_models(
     reader: &SqlitePool,
 ) -> Result<Vec<AvailableModelDto>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT model_id, display_name, input_nano_per_1m, output_nano_per_1m
+        "SELECT model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m
          FROM model_pricings
          WHERE enabled = 1
          ORDER BY model_id ASC",
@@ -758,6 +803,7 @@ pub(crate) async fn list_enabled_models(
             model_id: row.try_get("model_id")?,
             display_name: row.try_get("display_name")?,
             input_nano_per_1m: row.try_get("input_nano_per_1m")?,
+            cached_input_nano_per_1m: row.try_get("cached_input_nano_per_1m")?,
             output_nano_per_1m: row.try_get("output_nano_per_1m")?,
         });
     }
@@ -778,7 +824,7 @@ pub(crate) async fn select_candidates_for_model(
     }
 
     let ch_rows = sqlx::query(
-        "SELECT id, name, base_url, priority, weight, model_map_json, timeout_ms
+        "SELECT id, name, base_url, priority, weight, inject_include_usage, model_map_json, timeout_ms
          FROM channels
          WHERE enabled = 1
          ORDER BY priority ASC, created_at_ms ASC, id ASC",
@@ -828,6 +874,7 @@ pub(crate) async fn select_candidates_for_model(
             continue;
         }
         matching_channel_ids.push(id.clone());
+        let inject_int: i64 = ch_row.try_get("inject_include_usage")?;
         routable_channels.push(RoutableChannel {
             id,
             name: ch_row.try_get("name")?,
@@ -835,6 +882,7 @@ pub(crate) async fn select_candidates_for_model(
             priority: ch_row.try_get("priority")?,
             weight: ch_row.try_get("weight")?,
             timeout_ms: ch_row.try_get("timeout_ms")?,
+            inject_include_usage: inject_int != 0,
             upstream_model,
             healthy_keys,
         });
@@ -864,6 +912,7 @@ pub(crate) async fn select_candidates_for_model(
             priority: slot.priority,
             weight: slot.weight,
             timeout_ms: slot.timeout_ms,
+            inject_include_usage: slot.inject_include_usage,
             upstream_model: slot.upstream_model,
             channel_key_id: slot.key_id,
             channel_key_mask: slot.key_mask,
@@ -879,7 +928,7 @@ pub(crate) async fn list_routable_models_for_allowlist(
     allowed_models: &[String],
 ) -> Result<Vec<ModelPricingDto>, sqlx::Error> {
     let pricing_rows = sqlx::query(
-        "SELECT model_id, display_name, input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
+        "SELECT model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
          FROM model_pricings
          WHERE enabled = 1
          ORDER BY model_id ASC",
@@ -945,7 +994,7 @@ pub(crate) async fn get_model_pricing(
     model_id: &str,
 ) -> Result<Option<ModelPricingDto>, sqlx::Error> {
     let maybe_row = sqlx::query(
-        "SELECT model_id, display_name, input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
+        "SELECT model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms
          FROM model_pricings
          WHERE model_id = ?",
     )
@@ -1077,14 +1126,15 @@ pub(crate) async fn ensure_dev_channels_and_pricings(
         .fetch_one(&mut *tx)
         .await?;
     if existing_pricings == 0 {
-        for &(model_id, display_name, input_nano, output_nano) in DEFAULT_SEED_MODELS {
+        for &(model_id, display_name, input_nano, cached_nano, output_nano) in DEFAULT_SEED_MODELS {
             sqlx::query(
-                "INSERT OR IGNORE INTO model_pricings (model_id, display_name, input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms)
-                 VALUES (?, ?, ?, ?, 1, ?)",
+                "INSERT OR IGNORE INTO model_pricings (model_id, display_name, input_nano_per_1m, cached_input_nano_per_1m, output_nano_per_1m, enabled, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, 1, ?)",
             )
             .bind(model_id)
             .bind(display_name)
             .bind(input_nano)
+            .bind(cached_nano)
             .bind(output_nano)
             .bind(now)
             .execute(&mut *tx)

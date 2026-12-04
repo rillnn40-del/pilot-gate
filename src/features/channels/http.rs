@@ -90,6 +90,8 @@ struct CreateChannelRequest {
     weight: i64,
     enabled: Option<bool>,
     #[serde(default)]
+    inject_include_usage: Option<bool>,
+    #[serde(default)]
     model_map: BTreeMap<String, String>,
     timeout_ms: Option<i64>,
     #[serde(default)]
@@ -105,6 +107,8 @@ struct UpdateChannelRequest {
     priority: Option<i64>,
     weight: Option<i64>,
     enabled: Option<bool>,
+    #[serde(default)]
+    inject_include_usage: Option<bool>,
     model_map: Option<BTreeMap<String, String>>,
     timeout_ms: Option<i64>,
 }
@@ -150,6 +154,8 @@ struct UpsertPricingRequest {
     display_name: String,
     #[serde(rename = "inputNanoPer1m")]
     input_nano_per_1m: i64,
+    #[serde(default, rename = "cachedInputNanoPer1m")]
+    cached_input_nano_per_1m: Option<i64>,
     #[serde(rename = "outputNanoPer1m")]
     output_nano_per_1m: i64,
     enabled: bool,
@@ -241,6 +247,7 @@ async fn create_channel_handler(
         let timeout_ms = validate_timeout_ms(req.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS))?;
         let model_map = normalize_model_map(&req.model_map)?;
         let enabled = req.enabled.unwrap_or(true);
+        let inject_include_usage = req.inject_include_usage.unwrap_or(true);
 
         if req.initial_keys.len() > 50 {
             return Err(ApiError::validation_failed(
@@ -267,6 +274,7 @@ async fn create_channel_handler(
                 priority,
                 weight,
                 enabled,
+                inject_include_usage,
                 model_map,
                 timeout_ms,
                 initial_keys,
@@ -330,6 +338,7 @@ async fn update_channel_handler(
                 priority,
                 weight,
                 enabled: req.enabled,
+                inject_include_usage: req.inject_include_usage,
                 model_map,
                 timeout_ms,
             },
@@ -484,6 +493,7 @@ async fn upsert_pricing_handler(
         let display_name = validate_pricing_values(
             &req.display_name,
             req.input_nano_per_1m,
+            req.cached_input_nano_per_1m,
             req.output_nano_per_1m,
         )?;
         repo::upsert_pricing(
@@ -491,6 +501,7 @@ async fn upsert_pricing_handler(
             &model_id,
             &display_name,
             req.input_nano_per_1m,
+            req.cached_input_nano_per_1m,
             req.output_nano_per_1m,
             req.enabled,
             now_ms(),

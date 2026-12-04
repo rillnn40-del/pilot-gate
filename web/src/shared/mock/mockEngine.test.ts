@@ -557,4 +557,97 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
     expect(reg2.status).toBe(400);
     expect((JSON.parse(reg2.body) as ApiErrorEnvelope).error.code).toBe("CODE_INVALID");
   });
+
+  it("Slice 8: 支持渠道 injectIncludeUsage、模型缓存命中折扣单价 cachedInputNanoPer1m 与 Playground/日志 cachedTokens", async () => {
+    const engine = createMockEngine({ adminPath: "/console" });
+    const boot = JSON.parse(
+      (await engine.handleRequest({ method: "GET", url: "/console/api/bootstrap", headers: { host: "127.0.0.1:5173" } })).body,
+    ) as BootstrapResponse;
+    const csrf = boot.session.csrfToken;
+    expect(boot.availableModels.find((m) => m.modelId === "gpt-4o")?.cachedInputNanoPer1m).toBe(
+      1_250_000_000,
+    );
+    expect(
+      boot.availableModels.find((m) => m.modelId === "claude-3-7-sonnet")?.cachedInputNanoPer1m,
+    ).toBeNull();
+
+    // 1. 新建渠道支持显式传入 injectIncludeUsage: false，且支持 PATCH 切换
+    const createCh = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/admin/channels",
+      headers: {
+        host: "127.0.0.1:5173",
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Strict Legacy Upstream",
+        baseUrl: "https://api.example.com/v1",
+        priority: 3,
+        weight: 50,
+        injectIncludeUsage: false,
+        modelMap: {},
+      }),
+    });
+    expect(createCh.status).toBe(201);
+    const chJson = JSON.parse(createCh.body) as { channel: { id: string; injectIncludeUsage: boolean; version: number } };
+    expect(chJson.channel.injectIncludeUsage).toBe(false);
+
+    const patchCh = await engine.handleRequest({
+      method: "PATCH",
+      url: `/console/api/admin/channels/${chJson.channel.id}`,
+      headers: {
+        host: "127.0.0.1:5173",
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        expectedVersion: chJson.channel.version,
+        injectIncludeUsage: true,
+      }),
+    });
+    expect(patchCh.status).toBe(200);
+    expect((JSON.parse(patchCh.body) as { channel: { injectIncludeUsage: boolean } }).channel.injectIncludeUsage).toBe(true);
+
+    // 2. PUT /admin/pricings/:id 持久化 cachedInputNanoPer1m 并拒绝负数
+    const badPrice = await engine.handleRequest({
+      method: "PUT",
+      url: "/console/api/admin/pricings/text-embedding-3-small",
+      headers: {
+        host: "127.0.0.1:5173",
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        displayName: "Embedding Small",
+        inputNanoPer1m: 20_000_000,
+        cachedInputNanoPer1m: -1,
+        outputNanoPer1m: 0,
+        enabled: true,
+      }),
+    });
+    expect(badPrice.status).toBe(400);
+
+    const okPrice = await engine.handleRequest({
+      method: "PUT",
+      url: "/console/api/admin/pricings/deepseek-v3",
+      headers: {
+        host: "127.0.0.1:5173",
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        displayName: "DeepSeek V3",
+        inputNanoPer1m: 270_000_000,
+        cachedInputNanoPer1m: 70_000_000,
+        outputNanoPer1m: 1_100_000_000,
+        enabled: true,
+      }),
+    });
+    expect(okPrice.status).toBe(200);
+    expect(
+      (JSON.parse(okPrice.body) as { pricing: { cachedInputNanoPer1m: number | null } }).pricing
+        .cachedInputNanoPer1m,
+    ).toBe(70_000_000);
+  });
 });

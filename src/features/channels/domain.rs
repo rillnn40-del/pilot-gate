@@ -44,6 +44,7 @@ pub(super) struct RoutableChannel {
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
+    pub inject_include_usage: bool,
     pub upstream_model: String,
     pub healthy_keys: Vec<RoutableKeySlot>,
 }
@@ -56,6 +57,7 @@ pub(super) struct SelectedSlot {
     pub priority: i64,
     pub weight: i64,
     pub timeout_ms: i64,
+    pub inject_include_usage: bool,
     pub upstream_model: String,
     pub key_id: String,
     pub key_mask: String,
@@ -168,6 +170,7 @@ pub(super) fn plan_route_candidates(
                         priority: ch.priority,
                         weight: ch.weight,
                         timeout_ms: ch.timeout_ms,
+                        inject_include_usage: ch.inject_include_usage,
                         upstream_model: ch.upstream_model.clone(),
                         key_id: slot.id.clone(),
                         key_mask: slot.key_mask.clone(),
@@ -404,6 +407,7 @@ pub(super) fn validate_model_id(raw: &str) -> Result<String, ApiError> {
 pub(super) fn validate_pricing_values(
     display_name: &str,
     input_nano_per_1m: i64,
+    cached_input_nano_per_1m: Option<i64>,
     output_nano_per_1m: i64,
 ) -> Result<String, ApiError> {
     let trimmed_name = display_name.trim();
@@ -416,6 +420,14 @@ pub(super) fn validate_pricing_values(
     if input_nano_per_1m < 0 {
         return Err(ApiError::validation_failed("inputNanoPer1m must be >= 0")
             .with_field("inputNanoPer1m", "must be >= 0"));
+    }
+    if let Some(cached_nano) = cached_input_nano_per_1m
+        && cached_nano < 0
+    {
+        return Err(
+            ApiError::validation_failed("cachedInputNanoPer1m must be >= 0")
+                .with_field("cachedInputNanoPer1m", "must be >= 0"),
+        );
     }
     if output_nano_per_1m < 0 {
         return Err(ApiError::validation_failed("outputNanoPer1m must be >= 0")
@@ -447,6 +459,7 @@ mod tests {
             priority,
             weight,
             timeout_ms: 30_000,
+            inject_include_usage: true,
             upstream_model: upstream_model.to_string(),
             healthy_keys: key_ids
                 .iter()

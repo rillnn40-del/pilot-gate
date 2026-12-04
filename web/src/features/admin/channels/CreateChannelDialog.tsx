@@ -19,6 +19,7 @@ import {
   PasswordInput,
 } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiClientError } from "@/shared/api";
 import { queryKeys } from "@/shared/queryKeys";
@@ -39,6 +40,7 @@ interface CreateDraftState {
   priority: number;
   weight: number;
   timeoutMs: number;
+  injectIncludeUsage: boolean;
   modelMapText: string;
   initialKeyLabel: string;
   initialKeySecret: string;
@@ -50,6 +52,7 @@ const INITIAL_CREATE_DRAFT: CreateDraftState = {
   priority: 1,
   weight: 100,
   timeoutMs: 30_000,
+  injectIncludeUsage: true,
   modelMapText: "",
   initialKeyLabel: "",
   initialKeySecret: "",
@@ -146,6 +149,7 @@ export function CreateChannelDialog({
         weight: committedWeight,
         timeoutMs: committedTimeout,
         enabled: true,
+        injectIncludeUsage: draft.injectIncludeUsage,
         modelMap: parsedMap.value,
         ...(initialKeys ? { initialKeys } : {}),
       });
@@ -315,6 +319,25 @@ export function CreateChannelDialog({
                 min={1_000}
                 max={300_000}
                 onCommit={(v) => setDraft((prev) => ({ ...prev, timeoutMs: v }))}
+                disabled={isSubmitting}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
+              <div className="min-w-0">
+                <Label htmlFor="create-ch-include-usage" className="text-foreground">
+                  流式自动注入 include_usage
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  向流式请求补充 stream_options.include_usage 以获取精确 Token；严苛白名单旧上游可关闭并回退字节估算。
+                </p>
+              </div>
+              <Switch
+                id="create-ch-include-usage"
+                checked={draft.injectIncludeUsage}
+                onCheckedChange={(checked) =>
+                  setDraft((prev) => ({ ...prev, injectIncludeUsage: checked }))
+                }
                 disabled={isSubmitting}
               />
             </div>

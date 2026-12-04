@@ -19,14 +19,17 @@ use tokio::task::JoinHandle;
 
 use super::domain::{
     MAX_CHAT_REQUEST_BYTES, SseFrameDelta, SseUsageAccumulator, compute_tps, extract_bearer_token,
-    extract_non_stream_usage_and_deltas, extract_prompt_text_bytes, parse_chat_completions_request,
+    extract_embeddings_usage, extract_non_stream_usage_and_deltas, extract_prompt_text_bytes,
+    parse_chat_completions_request, parse_embeddings_request,
 };
 use super::mock_upstream::{BoxByteStream, UpstreamAttemptSuccess, UpstreamStreamError};
 use super::settlement::{
     FailedProxyLogInput, SettlementInput, SettlementOutcome, record_failed_proxy_attempt,
     settle_completed_request,
 };
-use super::upstream::{SettlingByteStream, StreamSettlementContext, dispatch_with_failover};
+use super::upstream::{
+    SettlingByteStream, StreamSettlementContext, UpstreamEndpoint, dispatch_with_failover,
+};
 use crate::app::AppState;
 use crate::features::auth::{self, UserStatus};
 use crate::features::channels::{self, ModelPricingDto};
@@ -93,6 +96,7 @@ pub(crate) enum PlaygroundStreamEvent {
         ttft_ms: i64,
         duration_ms: i64,
         prompt_tokens: u64,
+        cached_tokens: u64,
         completion_tokens: u64,
         is_estimated_usage: bool,
         cost_nano_usd: i64,
@@ -344,7 +348,9 @@ pub(super) async fn chat_completions_handler(
         &state,
         &candidates,
         &parsed_req.raw_body,
-        parsed_req.is_stream,
+        UpstreamEndpoint::ChatCompletions {
+            is_stream: parsed_req.is_stream,
+        },
     )
     .await
     {
@@ -397,6 +403,7 @@ pub(super) async fn chat_completions_handler(
                     channel_key_id: dispatched.winner.channel_key_id,
                     logical_model: parsed_req.logical_model,
                     input_nano_per_1m: pricing.input_nano_per_1m,
+                    cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
                     output_nano_per_1m: pricing.output_nano_per_1m,
                     is_stream: false,
                     prompt_bytes: parsed_req.prompt_bytes,
@@ -445,6 +452,7 @@ pub(super) async fn chat_completions_handler(
                 channel_key_id: dispatched.winner.channel_key_id,
                 logical_model: parsed_req.logical_model,
                 input_nano_per_1m: pricing.input_nano_per_1m,
+                cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
                 output_nano_per_1m: pricing.output_nano_per_1m,
                 prompt_bytes: parsed_req.prompt_bytes,
                 ttft_ms,
@@ -475,6 +483,260 @@ pub(super) async fn chat_completions_handler(
                 HeaderValue::from_static("nosniff"),
             );
             resp
+        }
+    }
+}
+
+pub(super) async fn embeddings_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let request_started = Instant::now();
+    let request_id = extract_request_id(&extensions).unwrap_or_else(generate_request_id);
+
+    // 1. Bearer sub-key SHA-256 authentication (strictly ignores cookies)
+    let raw_token = match extract_bearer_token(&headers) {
+        Ok(tok) => tok,
+        Err(err) => return err.into_response(),
+    };
+
+    let now = now_ms();
+    let vkey = match keys::authenticate_bearer_key(&state.db.reader, raw_token, now).await {
+        Ok(vk) => vk,
+        Err(err) => return err.into_openai_error().into_response(),
+    };
+
+    // 2. Account status + Two-tier quota preflight + InFlight concurrency & soft-watermark guard
+    let balance_nano_usd = match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id)
+        .await
+    {
+        Ok(Some((UserStatus::Active, bal))) => bal,
+        Ok(Some((UserStatus::Disabled, _))) => {
+            return OpenAiError::new(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "account_disabled",
+                "User account is disabled",
+            )
+            .into_response();
+        }
+        Ok(None) => {
+            return OpenAiError::invalid_api_key("User account not found").into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed querying user balance for embeddings preflight");
+            return OpenAiError::internal("Internal database error").into_response();
+        }
+    };
+
+    if let Err(quota_err) = check_two_tier_quota(
+        balance_nano_usd,
+        vkey.quota_limit_nano_usd,
+        vkey.quota_used_nano_usd,
+    ) {
+        return quota_err.into_openai_error().into_response();
+    }
+
+    let inflight_permit = match state.inflight_limiter.try_acquire(
+        &vkey.user_id,
+        &vkey.id,
+        balance_nano_usd,
+        vkey.quota_limit_nano_usd,
+        vkey.quota_used_nano_usd,
+        state.config.max_user_inflight,
+        state.config.inflight_reserve_nano_usd,
+    ) {
+        Ok(permit) => permit,
+        Err(rej) => return rej.into_openai_error().into_response(),
+    };
+
+    let body = match body {
+        Ok(b) => b,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return OpenAiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request_too_large",
+                format!(
+                    "Request payload exceeds maximum size of {} bytes",
+                    MAX_CHAT_REQUEST_BYTES
+                ),
+            )
+            .into_response();
+        }
+        Err(_) => {
+            return OpenAiError::bad_request("Failed to read request body").into_response();
+        }
+    };
+
+    let parsed_req = match parse_embeddings_request(&body) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    // 3. Sub-key model allowlist + active model pricing check
+    if !is_model_allowed(&vkey.allowed_models, &parsed_req.logical_model) {
+        return OpenAiError::model_not_allowed(format!(
+            "Model '{}' is not allowed for this virtual API key",
+            parsed_req.logical_model
+        ))
+        .into_response();
+    }
+
+    let pricing: ModelPricingDto =
+        match channels::get_model_pricing(&state.db.reader, &parsed_req.logical_model).await {
+            Ok(Some(p)) if p.enabled => p,
+            Ok(_) => {
+                return OpenAiError::new(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "model_not_found",
+                    format!(
+                        "Model '{}' does not exist or is currently disabled",
+                        parsed_req.logical_model
+                    ),
+                )
+                .into_response();
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed querying embeddings model pricing");
+                return OpenAiError::internal("Internal database error").into_response();
+            }
+        };
+
+    // 4. GCRA per-key RPM rate limit check
+    if let Err(rpm_err) = state.rate_limiter.check_openai(&vkey.id, vkey.rpm_limit) {
+        return rpm_err.into_response();
+    }
+
+    // 5. Select up to 3 upstream candidates
+    let candidates = match channels::select_candidates_for_model(
+        &state.db.reader,
+        &state.config.master_key,
+        &state.router_state,
+        &parsed_req.logical_model,
+        now_ms(),
+        MAX_CANDIDATE_ATTEMPTS,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::error!(error = %err.message, "embeddings candidate selection failed");
+            return OpenAiError::internal("Failed to select upstream route").into_response();
+        }
+    };
+
+    if candidates.is_empty() {
+        return OpenAiError::upstream_error(format!(
+            "No healthy upstream channels available for model '{}'",
+            parsed_req.logical_model
+        ))
+        .into_response();
+    }
+
+    let last_candidate_meta = candidates
+        .last()
+        .map(|c| (c.channel_id.clone(), c.channel_name.clone()));
+
+    let dispatched = match dispatch_with_failover(
+        &state,
+        &candidates,
+        &parsed_req.raw_body,
+        UpstreamEndpoint::Embeddings,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err((openai_err, failover_attempts)) => {
+            let (channel_id, channel_name) = match last_candidate_meta {
+                Some((cid, cname)) => (Some(cid), Some(cname)),
+                None => (None, None),
+            };
+            let status_i64 = i64::from(openai_err.status.as_u16());
+            let err_code = if openai_err.status == StatusCode::BAD_GATEWAY {
+                "UPSTREAM_ERROR".to_string()
+            } else {
+                openai_err.code.to_string()
+            };
+            let _ = record_failed_proxy_attempt(
+                &state,
+                FailedProxyLogInput {
+                    request_id,
+                    user_id: vkey.user_id,
+                    virtual_key_id: vkey.id,
+                    virtual_key_mask: vkey.key_mask,
+                    channel_id,
+                    channel_name,
+                    logical_model: parsed_req.logical_model,
+                    is_stream: false,
+                    status_code: status_i64,
+                    error_code: err_code,
+                    duration_ms: elapsed_ms(request_started),
+                    failover_attempts,
+                },
+            )
+            .await;
+            drop(inflight_permit);
+            return openai_err.into_response();
+        }
+    };
+
+    match dispatched.success {
+        UpstreamAttemptSuccess::NonStream { body, ttft_ms } => {
+            let exact_usage = extract_embeddings_usage(&body);
+            let settle_res = settle_completed_request(
+                &state,
+                SettlementInput {
+                    request_id,
+                    user_id: vkey.user_id,
+                    virtual_key_id: vkey.id,
+                    virtual_key_mask: vkey.key_mask,
+                    channel_id: dispatched.winner.channel_id,
+                    channel_name: dispatched.winner.channel_name,
+                    channel_key_id: dispatched.winner.channel_key_id,
+                    logical_model: parsed_req.logical_model,
+                    input_nano_per_1m: pricing.input_nano_per_1m,
+                    cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
+                    output_nano_per_1m: pricing.output_nano_per_1m,
+                    is_stream: false,
+                    prompt_bytes: parsed_req.prompt_bytes,
+                    emitted_completion_bytes: 0,
+                    exact_usage,
+                    ttft_ms,
+                    duration_ms: elapsed_ms(request_started),
+                    failover_attempts: dispatched.failover_attempts,
+                    error_code: None,
+                },
+            )
+            .await;
+            drop(inflight_permit);
+
+            if let Err(err) = settle_res {
+                tracing::error!(error = %err.message, "embeddings settlement failed");
+                return OpenAiError::internal("Failed to settle request usage").into_response();
+            }
+
+            let mut resp = Response::new(Body::from(body));
+            *resp.status_mut() = StatusCode::OK;
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            hdrs.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        UpstreamAttemptSuccess::Stream { .. } => {
+            drop(inflight_permit);
+            OpenAiError::upstream_error("Unexpected streaming response from embeddings upstream")
+                .into_response()
         }
     }
 }
@@ -554,6 +816,7 @@ impl PlaygroundActiveStream {
             channel_key_id: ctx.channel_key_id,
             logical_model: ctx.logical_model,
             input_nano_per_1m: ctx.input_nano_per_1m,
+            cached_input_nano_per_1m: ctx.cached_input_nano_per_1m,
             output_nano_per_1m: ctx.output_nano_per_1m,
             is_stream: true,
             prompt_bytes: ctx.prompt_bytes,
@@ -610,6 +873,7 @@ impl Stream for PlaygroundActiveStream {
                                 ttft_ms: this.ttft_ms.max(0),
                                 duration_ms: duration_ms.max(this.ttft_ms.max(0)),
                                 prompt_tokens: outcome.prompt_tokens,
+                                cached_tokens: outcome.cached_tokens,
                                 completion_tokens: outcome.completion_tokens,
                                 is_estimated_usage: outcome.is_estimated_usage,
                                 cost_nano_usd: outcome.cost_nano_usd,
@@ -919,47 +1183,55 @@ pub(crate) fn execute_playground_completion(
             .last()
             .map(|c| (c.channel_id.clone(), c.channel_name.clone()));
 
-        let dispatched =
-            match dispatch_with_failover(&state, &candidates, &raw_body, spec.stream).await {
-                Ok(ok) => ok,
-                Err((openai_err, failover_attempts)) => {
-                    let (channel_id, channel_name) = match last_candidate_meta {
-                        Some((cid, cname)) => (Some(cid), Some(cname)),
-                        None => (None, None),
-                    };
-                    let status_u16 = openai_err.status.as_u16();
-                    let code = if openai_err.status == StatusCode::BAD_GATEWAY {
-                        "UPSTREAM_ERROR".to_string()
-                    } else {
-                        "VALIDATION_FAILED".to_string()
-                    };
-                    let _ = record_failed_proxy_attempt(
-                        &state,
-                        FailedProxyLogInput {
-                            request_id,
-                            user_id: vkey.user_id,
-                            virtual_key_id: vkey.id,
-                            virtual_key_mask: vkey.key_mask,
-                            channel_id,
-                            channel_name,
-                            logical_model,
-                            is_stream: spec.stream,
-                            status_code: i64::from(status_u16),
-                            error_code: code.clone(),
-                            duration_ms: elapsed_ms(request_started),
-                            failover_attempts,
-                        },
-                    )
-                    .await;
-                    return single_meta_and_error_stream(
-                        meta,
-                        status_u16,
-                        code,
-                        openai_err.message,
-                        openai_err.retry_after_secs,
-                    );
-                }
-            };
+        let dispatched = match dispatch_with_failover(
+            &state,
+            &candidates,
+            &raw_body,
+            UpstreamEndpoint::ChatCompletions {
+                is_stream: spec.stream,
+            },
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err((openai_err, failover_attempts)) => {
+                let (channel_id, channel_name) = match last_candidate_meta {
+                    Some((cid, cname)) => (Some(cid), Some(cname)),
+                    None => (None, None),
+                };
+                let status_u16 = openai_err.status.as_u16();
+                let code = if openai_err.status == StatusCode::BAD_GATEWAY {
+                    "UPSTREAM_ERROR".to_string()
+                } else {
+                    "VALIDATION_FAILED".to_string()
+                };
+                let _ = record_failed_proxy_attempt(
+                    &state,
+                    FailedProxyLogInput {
+                        request_id,
+                        user_id: vkey.user_id,
+                        virtual_key_id: vkey.id,
+                        virtual_key_mask: vkey.key_mask,
+                        channel_id,
+                        channel_name,
+                        logical_model,
+                        is_stream: spec.stream,
+                        status_code: i64::from(status_u16),
+                        error_code: code.clone(),
+                        duration_ms: elapsed_ms(request_started),
+                        failover_attempts,
+                    },
+                )
+                .await;
+                return single_meta_and_error_stream(
+                    meta,
+                    status_u16,
+                    code,
+                    openai_err.message,
+                    openai_err.retry_after_secs,
+                );
+            }
+        };
 
         match dispatched.success {
             UpstreamAttemptSuccess::NonStream { body, ttft_ms } => {
@@ -977,6 +1249,7 @@ pub(crate) fn execute_playground_completion(
                         channel_key_id: dispatched.winner.channel_key_id,
                         logical_model,
                         input_nano_per_1m: pricing.input_nano_per_1m,
+                        cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
                         output_nano_per_1m: pricing.output_nano_per_1m,
                         is_stream: false,
                         prompt_bytes,
@@ -1005,6 +1278,7 @@ pub(crate) fn execute_playground_completion(
                             ttft_ms: ttft_ms.max(0),
                             duration_ms: duration_ms.max(0),
                             prompt_tokens: outcome.prompt_tokens,
+                            cached_tokens: outcome.cached_tokens,
                             completion_tokens: outcome.completion_tokens,
                             is_estimated_usage: outcome.is_estimated_usage,
                             cost_nano_usd: outcome.cost_nano_usd,
@@ -1033,6 +1307,7 @@ pub(crate) fn execute_playground_completion(
                     channel_key_id: dispatched.winner.channel_key_id,
                     logical_model,
                     input_nano_per_1m: pricing.input_nano_per_1m,
+                    cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
                     output_nano_per_1m: pricing.output_nano_per_1m,
                     prompt_bytes,
                     ttft_ms,

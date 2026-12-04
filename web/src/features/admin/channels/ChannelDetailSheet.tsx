@@ -65,6 +65,7 @@ interface ChannelFormValues {
   weight: number;
   timeoutMs: number;
   enabled: boolean;
+  injectIncludeUsage: boolean;
   modelMapText: string;
 }
 
@@ -76,6 +77,7 @@ function toFormValues(channel: ChannelDto): ChannelFormValues {
     weight: channel.weight,
     timeoutMs: channel.timeoutMs,
     enabled: channel.enabled,
+    injectIncludeUsage: channel.injectIncludeUsage,
     modelMapText: serializeModelMapText(channel.modelMap),
   };
 }
@@ -127,6 +129,7 @@ export function ChannelDetailSheet({
           weight: 100,
           timeoutMs: 30_000,
           enabled: true,
+          injectIncludeUsage: true,
           modelMapText: "",
         },
   });
@@ -258,6 +261,7 @@ export function ChannelDetailSheet({
       weight: committedWeight ?? current.weight,
       timeoutMs: committedTimeout ?? current.timeoutMs,
       enabled: current.enabled,
+      injectIncludeUsage: current.injectIncludeUsage,
       modelMap: parsedMap.value,
     };
   };
@@ -657,6 +661,30 @@ export function ChannelDetailSheet({
                       render={({ field }) => (
                         <Switch
                           id="sheet-ch-enabled"
+                          checked={field.value}
+                          onCheckedChange={(checked) => field.onChange(checked)}
+                          disabled={isSaving || isOverwriting}
+                        />
+                      )}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
+                    <div className="min-w-0">
+                      <Label htmlFor="sheet-ch-include-usage" className="text-foreground">
+                        流式自动注入 include_usage
+                        <DirtyDot dirty={Boolean(dirtyFields.injectIncludeUsage)} />
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        兼容拒收未知 stream_options 字段的上游端点时可关闭，自动回退 UTF-8 字节估算结算
+                      </p>
+                    </div>
+                    <Controller
+                      control={control}
+                      name="injectIncludeUsage"
+                      render={({ field }) => (
+                        <Switch
+                          id="sheet-ch-include-usage"
                           checked={field.value}
                           onCheckedChange={(checked) => field.onChange(checked)}
                           disabled={isSaving || isOverwriting}

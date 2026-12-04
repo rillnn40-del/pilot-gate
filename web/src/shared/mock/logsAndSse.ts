@@ -82,6 +82,7 @@ export function handleLogsAndSseRoutes(
         statusCode: idx % 15 === 0 ? 502 : 200,
         errorCode: idx % 15 === 0 ? "UPSTREAM_ERROR" : null,
         promptTokens: 480 + idx * 12,
+        cachedTokens: idx % 3 === 0 ? 160 : 0,
         completionTokens: 920 + idx * 19,
         isEstimatedUsage: false,
         costNanoUsd: 640_000 + idx * 15_000,
@@ -188,9 +189,19 @@ export function handleLogsAndSseRoutes(
       "并按纳美元向上取整原子结算。",
     ];
     const completionTokens = 28;
-    const inCost = ceilTokenCostNanoUsd(promptTokens, pricing?.inputNanoPer1m ?? 150_000_000);
+    const cachedTokens =
+      pricing?.cachedInputNanoPer1m !== null &&
+      pricing?.cachedInputNanoPer1m !== undefined &&
+      promptTokens >= 12
+        ? Math.floor(promptTokens / 2)
+        : 0;
+    const uncachedTokens = promptTokens - cachedTokens;
+    const standardInRate = pricing?.inputNanoPer1m ?? 150_000_000;
+    const cachedInRate = pricing?.cachedInputNanoPer1m ?? standardInRate;
+    const uncachedCost = ceilTokenCostNanoUsd(uncachedTokens, standardInRate);
+    const cachedCost = ceilTokenCostNanoUsd(cachedTokens, cachedInRate);
     const outCost = ceilTokenCostNanoUsd(completionTokens, pricing?.outputNanoPer1m ?? 600_000_000);
-    const costNanoUsd = Number(inCost + outCost);
+    const costNanoUsd = Number(uncachedCost + cachedCost + outCost);
 
     user.balanceNanoUsd -= costNanoUsd;
     matchedKey.quotaUsedNanoUsd += costNanoUsd;
@@ -210,6 +221,7 @@ export function handleLogsAndSseRoutes(
       statusCode: 200,
       errorCode: null,
       promptTokens,
+      cachedTokens,
       completionTokens,
       isEstimatedUsage: false,
       costNanoUsd,
@@ -229,6 +241,7 @@ export function handleLogsAndSseRoutes(
       ttftMs: 94,
       durationMs: 420,
       promptTokens,
+      cachedTokens,
       completionTokens,
       isEstimatedUsage: false,
       costNanoUsd,

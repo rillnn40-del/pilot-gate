@@ -11,11 +11,11 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
 use super::domain::{
-    MAX_NON_STREAM_RESPONSE_BYTES, SseUsageAccumulator, build_upstream_payload,
-    redact_upstream_error_with_secret,
+    MAX_NON_STREAM_RESPONSE_BYTES, SseUsageAccumulator, build_embeddings_upstream_payload,
+    build_upstream_payload, redact_upstream_error_with_secret,
 };
 use super::mock_upstream::{
-    BoxByteStream, UpstreamAttemptError, UpstreamAttemptSuccess, UpstreamStreamError,
+    BoxByteStream, MockEndpoint, UpstreamAttemptError, UpstreamAttemptSuccess, UpstreamStreamError,
     execute_mock_candidate,
 };
 use super::settlement::{SettlementInput, settle_completed_request};
@@ -26,6 +26,12 @@ use crate::shared::error::{OpenAiError, now_ms};
 use crate::shared::ssrf;
 
 const MAX_UPSTREAM_ERROR_PREVIEW_BYTES: usize = 2_048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpstreamEndpoint {
+    ChatCompletions { is_stream: bool },
+    Embeddings,
+}
 
 pub(super) struct DispatchedUpstream {
     pub winner: UpstreamCandidate,
@@ -44,6 +50,7 @@ pub(super) struct StreamSettlementContext {
     pub channel_key_id: String,
     pub logical_model: String,
     pub input_nano_per_1m: i64,
+    pub cached_input_nano_per_1m: Option<i64>,
     pub output_nano_per_1m: i64,
     pub prompt_bytes: usize,
     pub ttft_ms: i64,
@@ -157,7 +164,7 @@ async fn execute_single_candidate(
     state: &AppState,
     candidate: &UpstreamCandidate,
     outbound_body: Vec<u8>,
-    is_stream: bool,
+    endpoint: UpstreamEndpoint,
 ) -> Result<UpstreamAttemptSuccess, UpstreamAttemptError> {
     // 1. Synchronously validate URL scheme, credentials, blacklists, and IP literals (zero DNS I/O);
     //    domain DNS resolution and DNS-rebinding defense run once per TCP socket inside `SsrfSafeDnsResolver`.
@@ -174,11 +181,20 @@ async fn execute_single_candidate(
     })?;
 
     if normalized_url.starts_with("mock://") {
-        return execute_mock_candidate(state.config.dev, candidate, &outbound_body, is_stream)
-            .await;
+        let mock_ep = match endpoint {
+            UpstreamEndpoint::ChatCompletions { is_stream } => {
+                MockEndpoint::ChatCompletions { is_stream }
+            }
+            UpstreamEndpoint::Embeddings => MockEndpoint::Embeddings,
+        };
+        return execute_mock_candidate(state.config.dev, candidate, &outbound_body, mock_ep).await;
     }
 
-    let endpoint_url = format!("{}/chat/completions", normalized_url.trim_end_matches('/'));
+    let (subpath, is_stream) = match endpoint {
+        UpstreamEndpoint::ChatCompletions { is_stream } => ("chat/completions", is_stream),
+        UpstreamEndpoint::Embeddings => ("embeddings", false),
+    };
+    let endpoint_url = format!("{}/{subpath}", normalized_url.trim_end_matches('/'));
     let timeout_dur = Duration::from_millis(
         u64::try_from(candidate.timeout_ms.clamp(1_000, 300_000)).unwrap_or(30_000),
     );
@@ -342,20 +358,30 @@ pub(super) async fn dispatch_with_failover(
     state: &AppState,
     candidates: &[UpstreamCandidate],
     raw_body: &Map<String, Value>,
-    is_stream: bool,
+    endpoint: UpstreamEndpoint,
 ) -> Result<DispatchedUpstream, (OpenAiError, i64)> {
     let mut last_client_message =
         String::from("All upstream providers failed to serve the request");
 
     for (idx, candidate) in candidates.iter().enumerate() {
         let failover_so_far = i64::try_from(idx).unwrap_or(0);
-        let outbound_body =
-            match build_upstream_payload(raw_body, &candidate.upstream_model, is_stream) {
-                Ok(bytes) => bytes,
-                Err(err) => return Err((err, failover_so_far)),
-            };
+        let outbound_body = match endpoint {
+            UpstreamEndpoint::ChatCompletions { is_stream } => build_upstream_payload(
+                raw_body,
+                &candidate.upstream_model,
+                is_stream,
+                candidate.inject_include_usage,
+            ),
+            UpstreamEndpoint::Embeddings => {
+                build_embeddings_upstream_payload(raw_body, &candidate.upstream_model)
+            }
+        };
+        let outbound_body = match outbound_body {
+            Ok(bytes) => bytes,
+            Err(err) => return Err((err, failover_so_far)),
+        };
 
-        match execute_single_candidate(state, candidate, outbound_body, is_stream).await {
+        match execute_single_candidate(state, candidate, outbound_body, endpoint).await {
             Ok(success) => {
                 return Ok(DispatchedUpstream {
                     winner: candidate.clone(),
@@ -458,6 +484,7 @@ impl SettlingByteStream {
             channel_key_id: ctx.channel_key_id,
             logical_model: ctx.logical_model,
             input_nano_per_1m: ctx.input_nano_per_1m,
+            cached_input_nano_per_1m: ctx.cached_input_nano_per_1m,
             output_nano_per_1m: ctx.output_nano_per_1m,
             is_stream: true,
             prompt_bytes: ctx.prompt_bytes,

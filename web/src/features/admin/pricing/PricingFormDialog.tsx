@@ -19,7 +19,11 @@ import { formatInteger } from "@/shared/format";
 import { queryKeys } from "@/shared/queryKeys";
 import type { ListPricingsResponse, ModelPricingDto } from "@/shared/types";
 
-import { nanoToUsdInputNumber, parseUsdDraftToNano } from "./model";
+import {
+  nanoToUsdInputNumber,
+  nanoToUsdInputString,
+  parseUsdDraftToNano,
+} from "./model";
 import { formatPricingApiError, upsertAdminPricing } from "./queries";
 
 export type PricingDialogMode = "create" | "edit";
@@ -45,6 +49,7 @@ export function PricingFormDialog({
   const [modelId, setModelId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [inputUsdPer1m, setInputUsdPer1m] = useState(0.15);
+  const [cachedInputUsdDraft, setCachedInputUsdDraft] = useState("");
   const [outputUsdPer1m, setOutputUsdPer1m] = useState(0.6);
   const [enabled, setEnabled] = useState(true);
   const [numericSeed, setNumericSeed] = useState(0);
@@ -68,12 +73,18 @@ export function PricingFormDialog({
       setModelId(targetPricing.modelId);
       setDisplayName(targetPricing.displayName);
       setInputUsdPer1m(nanoToUsdInputNumber(targetPricing.inputNanoPer1m));
+      setCachedInputUsdDraft(
+        targetPricing.cachedInputNanoPer1m !== null
+          ? nanoToUsdInputString(targetPricing.cachedInputNanoPer1m)
+          : "",
+      );
       setOutputUsdPer1m(nanoToUsdInputNumber(targetPricing.outputNanoPer1m));
       setEnabled(targetPricing.enabled);
     } else {
       setModelId("");
       setDisplayName("");
       setInputUsdPer1m(0.15);
+      setCachedInputUsdDraft("");
       setOutputUsdPer1m(0.6);
       setEnabled(true);
     }
@@ -89,6 +100,9 @@ export function PricingFormDialog({
   }
 
   const previewInputNano = parseUsdDraftToNano(inputUsdPer1m) ?? 0;
+  const trimmedCachedDraft = cachedInputUsdDraft.trim();
+  const previewCachedNano =
+    trimmedCachedDraft.length > 0 ? parseUsdDraftToNano(trimmedCachedDraft) : null;
   const previewOutputNano = parseUsdDraftToNano(outputUsdPer1m) ?? 0;
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -130,13 +144,24 @@ export function PricingFormDialog({
 
     const inputNanoPer1m = inRes.ok ? parseUsdDraftToNano(inRes.raw) : null;
     const outputNanoPer1m = outRes.ok ? parseUsdDraftToNano(outRes.raw) : null;
+    const cachedTrimmed = cachedInputUsdDraft.trim();
+    const cachedInputNanoPer1m =
+      cachedTrimmed.length === 0 ? null : parseUsdDraftToNano(cachedTrimmed);
 
     if (inputNanoPer1m === null || outputNanoPer1m === null) {
       setPriceError("单价格式不合法，请输入非负美元数值（最多支持 9 位小数）");
       hasError = true;
+    } else if (cachedTrimmed.length > 0 && cachedInputNanoPer1m === null) {
+      setPriceError("缓存命中单价格式不合法，请输入非负美元数值（最多支持 9 位小数）或留空");
+      hasError = true;
     }
 
-    if (hasError || inputNanoPer1m === null || outputNanoPer1m === null) {
+    if (
+      hasError ||
+      inputNanoPer1m === null ||
+      outputNanoPer1m === null ||
+      (cachedTrimmed.length > 0 && cachedInputNanoPer1m === null)
+    ) {
       return;
     }
 
@@ -145,6 +170,7 @@ export function PricingFormDialog({
       const res = await upsertAdminPricing(resolvedModelId, {
         displayName: trimmedDisplayName,
         inputNanoPer1m,
+        cachedInputNanoPer1m,
         outputNanoPer1m,
         enabled,
       });
@@ -298,6 +324,31 @@ export function PricingFormDialog({
               />
               <span className="font-mono text-xs tabular-nums text-muted-foreground">
                 = {formatInteger(previewOutputNano)} nano-USD
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-1.5 sm:col-span-2">
+              <Label htmlFor="pricing-cached-input-usd">缓存命中单价 (USD / 1M，可选)</Label>
+              <Input
+                id="pricing-cached-input-usd"
+                inputMode="decimal"
+                value={cachedInputUsdDraft}
+                onChange={(e) => {
+                  setCachedInputUsdDraft(e.target.value);
+                  if (priceError) setPriceError(null);
+                }}
+                placeholder="留空则跟随标准输入单价计费（如 0.075）"
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono tabular-nums"
+                disabled={isSubmitting}
+              />
+              <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                {trimmedCachedDraft.length === 0
+                  ? "缓存折算: 跟随标准输入单价"
+                  : previewCachedNano !== null
+                    ? `缓存折算: ${formatInteger(previewCachedNano)} nano-USD`
+                    : "缓存折算: 待输入合法非负美元单价"}
               </span>
             </div>
           </div>

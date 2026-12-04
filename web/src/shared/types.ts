@@ -60,6 +60,7 @@ export interface AvailableModelDto {
   modelId: string;
   displayName: string;
   inputNanoPer1m: number;
+  cachedInputNanoPer1m: number | null;
   outputNanoPer1m: number;
 }
 
@@ -254,6 +255,7 @@ export interface ChannelDto {
   priority: number;
   weight: number;
   enabled: boolean;
+  injectIncludeUsage: boolean;
   modelMap: Record<string, string>;
   timeoutMs: number;
   version: number;
@@ -273,6 +275,7 @@ export interface CreateChannelRequest {
   priority: number;
   weight: number;
   enabled?: boolean;
+  injectIncludeUsage?: boolean;
   modelMap: Record<string, string>;
   timeoutMs?: number;
   initialKeys?: Array<{ label: string; secret: string }>;
@@ -285,6 +288,7 @@ export interface UpdateChannelRequest {
   priority?: number;
   weight?: number;
   enabled?: boolean;
+  injectIncludeUsage?: boolean;
   modelMap?: Record<string, string>;
   timeoutMs?: number;
 }
@@ -304,6 +308,7 @@ export interface ModelPricingDto {
   modelId: string;
   displayName: string;
   inputNanoPer1m: number;
+  cachedInputNanoPer1m: number | null;
   outputNanoPer1m: number;
   enabled: boolean;
   updatedAtMs: number;
@@ -317,6 +322,7 @@ export interface ListPricingsResponse {
 export interface UpsertPricingRequest {
   displayName: string;
   inputNanoPer1m: number;
+  cachedInputNanoPer1m?: number | null;
   outputNanoPer1m: number;
   enabled: boolean;
 }
@@ -352,6 +358,7 @@ export interface PlaygroundDoneEvent {
   ttftMs: number;
   durationMs: number;
   promptTokens: number;
+  cachedTokens: number;
   completionTokens: number;
   isEstimatedUsage: boolean;
   costNanoUsd: number;
@@ -379,6 +386,7 @@ export interface UsageLogDto {
   statusCode: number;
   errorCode: string | null;
   promptTokens: number;
+  cachedTokens: number;
   completionTokens: number;
   isEstimatedUsage: boolean;
   costNanoUsd: number;

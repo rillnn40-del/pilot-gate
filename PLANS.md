@@ -13,6 +13,7 @@
   - [x] 垂直切片拆解与验收清单规划
 - [x] **阶段 3：前后端对偶受控实现（Slice 0 – Slice 6）**
 - [x] **阶段 5–6：全栈门禁终验与安全审查收口（Slice 7）**
+- [x] **阶段 7：v0.2 生产运行态加固、开源容器化与兼容扩展（Slice 8）**
 
 ---
 
@@ -68,3 +69,10 @@
   - [x] Vitest 有状态 Mock 契约测试全绿 + `scripts/verify.ps1` 全绿（核实 `web/dist/assets` 严格单 JS / 单 CSS）。
   - [x] Playwright + `@axe-core/playwright` 跑通浅/深独立 `BrowserContext` × `1440×900` / `390×844` × 6 类界面态 + 打开态浮层无障碍扫描 + 跨轮询零 `[data-skeleton]` 闪回 + 真实 Rust 后端 `/console` 严格 `nonce` CSP 与路径穿越 `404` 终验（全程 `0` 报错）。
   - [x] 完成变更爆炸半径与安全红线复核，核对 `AGENTS.md` / `ARCHITECTURE.md` 一致性并完成最终交付。
+
+### [x] Slice 8：运行态纵深加固、开源容器化交付、Prompt Caching 折扣计费与 `/v1/embeddings`（v0.2）
+- **目标**：在不破坏 7 条核心硬不变量的前提下，分 3 个独立阶段补齐多连接并发软水位线、受信任反代真实 IP、单次 DNS 解析、定时 SQLite 小批清理、MIT 开源容器化与 CI 流水线，以及 Prompt Caching 折扣计费、渠道级 `include_usage` 兼容开关与 `/v1/embeddings` 数据面端点。
+- **交付项**：
+  - [x] Stage 1 运行态安全加固：`UserInFlightLimiter` 在途并发上限与多并发软水位线（结算事务提交后 RAII 释放）、`/v1/*` 局部无凭据 `CorsLayer`、`--trusted-proxies` CIDR 真实客户端 IP 提取、连接层单次解析 `SsrfSafeDnsResolver`（消除应用层二次 DNS 查询）、后台 `LIMIT 500` 定期清理过期 `sessions` 与超期 `usage_logs`（永久保留 `wallet_ledger`）。
+  - [x] Stage 2 开源与容器化基建：MIT `LICENSE`、中英双语快速上手 `README.md`、三阶段 `Dockerfile`（`distroless/cc-debian12:nonroot` `65532` 运行 + `/data` 权限对齐）、`docker-compose.yml`、纯 LF `scripts/verify.sh` + `.gitattributes`、GitHub Actions `verify-linux` / `verify-windows` 双平台 CI。
+  - [x] Stage 3 协议与计费增量扩展（`0002` 迁移 + 前后端对偶）：`migrations/0002_slice8_cache_pricing_and_channel_caps.sql`、Prompt Caching 命中输入独立向上取整折扣算术（兼容 OpenAI / DeepSeek / 聚合网关缓存字段）、渠道级 `inject_include_usage` 流式兼容开关、`POST /v1/embeddings` 转发与定点计费、前端类型/有状态 Mock/管理端与日志调试台 UI 对偶更新，以及全套 `scripts/verify.ps1` + Playwright 双主题双视口 E2E 终验。

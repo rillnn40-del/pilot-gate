@@ -294,6 +294,9 @@ function PricingWorkspace() {
                       输入单价 (/ 1M)
                     </th>
                     <th scope="col" className="px-3 py-2.5 text-right">
+                      缓存命中 (/ 1M)
+                    </th>
+                    <th scope="col" className="px-3 py-2.5 text-right">
                       输出单价 (/ 1M)
                     </th>
                     <th scope="col" className="px-3 py-2.5">
@@ -333,6 +336,21 @@ function PricingWorkspace() {
                           <div className="font-mono text-xs tabular-nums text-muted-foreground">
                             {formatInteger(item.inputNanoPer1m)} nano
                           </div>
+                        </td>
+
+                        <td className="px-3 py-3.5 text-right">
+                          {item.cachedInputNanoPer1m !== null ? (
+                            <>
+                              <div className="font-mono text-sm font-semibold tabular-nums text-foreground">
+                                {formatPricePer1mUsd(item.cachedInputNanoPer1m)}
+                              </div>
+                              <div className="font-mono text-xs tabular-nums text-muted-foreground">
+                                {formatInteger(item.cachedInputNanoPer1m)} nano
+                              </div>
+                            </>
+                          ) : (
+                            <span className="font-mono text-sm text-muted-foreground">—</span>
+                          )}
                         </td>
 
                         <td className="px-3 py-3.5 text-right">

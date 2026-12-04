@@ -11,9 +11,10 @@
 - **健康探针**：`GET /healthz`
   - 正常：`200 OK` `{ "status": "ok", "serverNowMs": 1764842400000 }`
   - 停机排空中：`503 Service Unavailable`
-- **数据面（OpenAI 兼容，仅认 `Authorization: Bearer sk-pilot-...`，忽略 Cookie）**：
+- **数据面（OpenAI 兼容，仅认 `Authorization: Bearer sk-pilot-...`，忽略 Cookie；子树内局部挂载无凭据 `CorsLayer` 放行 `GET/POST/OPTIONS` 与 `Authorization/Content-Type/X-Request-Id`）**：
   - `GET /v1/models`
   - `POST /v1/chat/completions`
+  - `POST /v1/embeddings`
 - **管控面（默认 `ADMIN_PATH = "/console"`，可由 `--admin-path` / `PILOT_ADMIN_PATH` 配置，去除尾随 `/`）**：
   - 静态资源：`GET {ADMIN_PATH}/assets/{*path}`（免登录，`..` 或 `\` 返回 `404`，响应头含 `Cache-Control: public, max-age=31536000, immutable`、`X-Content-Type-Options: nosniff`）
   - 管控 API：`{ADMIN_PATH}/api/*`（响应头含 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；未知 API 子路径返回结构化 `404 NOT_FOUND` JSON，绝不回退为 SPA HTML）
@@ -102,6 +103,11 @@ X-Robots-Tag: noindex, nofollow
 9. `model_pricings`: `model_id TEXT PK`, `display_name TEXT NOT NULL`, `input_nano_per_1m INTEGER NOT NULL CHECK (input_nano_per_1m >= 0)`, `output_nano_per_1m INTEGER NOT NULL CHECK (output_nano_per_1m >= 0)`, `enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))`, `updated_at_ms INTEGER NOT NULL`.
 10. `usage_logs`（严禁任何 prompt/completion 文本列）: `id TEXT PK`, `request_id TEXT NOT NULL`, `user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE`, `virtual_key_id TEXT REFERENCES virtual_keys(id) ON DELETE SET NULL`, `virtual_key_mask TEXT NOT NULL`, `channel_id TEXT`, `channel_name TEXT`, `model TEXT NOT NULL`, `is_stream INTEGER NOT NULL DEFAULT 0 CHECK (is_stream IN (0,1))`, `status_code INTEGER NOT NULL`, `error_code TEXT`, `prompt_tokens INTEGER NOT NULL DEFAULT 0`, `completion_tokens INTEGER NOT NULL DEFAULT 0`, `is_estimated_usage INTEGER NOT NULL DEFAULT 0 CHECK (is_estimated_usage IN (0,1))`, `cost_nano_usd INTEGER NOT NULL DEFAULT 0`, `ttft_ms INTEGER`, `duration_ms INTEGER NOT NULL`, `failover_attempts INTEGER NOT NULL DEFAULT 0`, `created_at_ms INTEGER NOT NULL`. Indexes: `(user_id, created_at_ms DESC, id DESC)`, `(created_at_ms DESC, id DESC)`.
 
+### 3.1 Slice 8 增量迁移 (`migrations/0002_slice8_cache_pricing_and_channel_caps.sql`)
+- `channels`: 新增 `inject_include_usage INTEGER NOT NULL DEFAULT 1 CHECK (inject_include_usage IN (0, 1))`（控制流式请求是否自动注入 `stream_options.include_usage`）。
+- `model_pricings`: 新增 `cached_input_nano_per_1m INTEGER CHECK (cached_input_nano_per_1m IS NULL OR cached_input_nano_per_1m >= 0)`（可选 Prompt Caching 命中输入百万 Token 折扣单价，`NULL` 时回退按 `input_nano_per_1m` 计费）。
+- `usage_logs`: 新增 `cached_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0)`（记录单次请求上游回报并钳制不超过 `prompt_tokens` 的缓存命中 Token 数）。
+
 ---
 
 ## 4. 管控面 REST / SSE 接口 DTO 清单 (`{ADMIN_PATH}/api/*`)
@@ -131,6 +137,7 @@ X-Robots-Tag: noindex, nofollow
         modelId: string;
         displayName: string;
         inputNanoPer1m: number;
+        cachedInputNanoPer1m: number | null;
         outputNanoPer1m: number;
       }>;
     }
@@ -244,6 +251,7 @@ X-Robots-Tag: noindex, nofollow
       priority: number;
       weight: number;
       enabled: boolean;
+      injectIncludeUsage: boolean;
       modelMap: Record<string, string>; // logicalModel -> upstreamModel
       timeoutMs: number;
       version: number;
@@ -253,10 +261,10 @@ X-Robots-Tag: noindex, nofollow
     }
     ```
 - `POST /api/admin/channels`
-  - Req: `{ name: string; baseUrl: string; priority: number; weight: number; enabled?: boolean; modelMap: Record<string, string>; timeoutMs?: number; initialKeys?: Array<{ label: string; secret: string }> }`
+  - Req: `{ name: string; baseUrl: string; priority: number; weight: number; enabled?: boolean; injectIncludeUsage?: boolean; modelMap: Record<string, string>; timeoutMs?: number; initialKeys?: Array<{ label: string; secret: string }> }`
   - Res `201`: `{ serverNowMs: number; channel: ChannelDto }`（强制经 `ssrf::validate_upstream_url` 校验）
 - `PATCH /api/admin/channels/{id}`
-  - Req: `{ expectedVersion: number; name?: string; baseUrl?: string; priority?: number; weight?: number; enabled?: boolean; modelMap?: Record<string, string>; timeoutMs?: number }`
+  - Req: `{ expectedVersion: number; name?: string; baseUrl?: string; priority?: number; weight?: number; enabled?: boolean; injectIncludeUsage?: boolean; modelMap?: Record<string, string>; timeoutMs?: number }`
   - Res `200`: `{ serverNowMs: number; channel: ChannelDto }`（`412` 乐观锁保护）
 - `DELETE /api/admin/channels/{id}` -> `204` 空体
 - `POST /api/admin/channels/{id}/keys`
@@ -269,7 +277,7 @@ X-Robots-Tag: noindex, nofollow
 - `GET /api/admin/pricings`
   - Res `200`: `{ serverNowMs: number; pricings: ModelPricingDto[] }`
 - `PUT /api/admin/pricings/{modelId}`
-  - Req: `{ displayName: string; inputNanoPer1m: number; outputNanoPer1m: number; enabled: boolean }`
+  - Req: `{ displayName: string; inputNanoPer1m: number; cachedInputNanoPer1m?: number | null; outputNanoPer1m: number; enabled: boolean }`
   - Res `200`: `{ serverNowMs: number; pricing: ModelPricingDto }`
 - `DELETE /api/admin/pricings/{modelId}` -> `204` 空体
 
@@ -290,7 +298,7 @@ X-Robots-Tag: noindex, nofollow
   - SSE 帧契约：
     - `event: meta` -> `data: {"requestId":"...","serverNowMs":...,"model":"...","keyMask":"..."}`
     - `event: delta` -> `data: {"content":"...","reasoning":"..."}`
-    - `event: done` -> `data: {"ttftMs":120,"durationMs":850,"promptTokens":24,"completionTokens":68,"isEstimatedUsage":false,"costNanoUsd":45600,"tps":79.9,"balanceAfterNanoUsd":...}`
+    - `event: done` -> `data: {"ttftMs":120,"durationMs":850,"promptTokens":24,"cachedTokens":12,"completionTokens":68,"isEstimatedUsage":false,"costNanoUsd":45600,"tps":79.9,"balanceAfterNanoUsd":...}`
     - `event: error` -> `data: {"code":"RATE_LIMITED","message":"...","status":429,"retryAfterSec":12}`
 - `GET /api/logs`
   - Query: `limit` (1..100, default 50), `cursor` (`"{createdAtMs}:{id}"`), `q` (匹配模型或子 Key 掩码或 requestId), `status` (`"all" | "ok" | "error"`), `model`, `scope` (`"mine" | "all"`，仅管理员可传 `"all"`)

@@ -128,6 +128,7 @@ export function handleChannelAndPricingRoutes(
       priority: payload?.priority ?? 1,
       weight: payload?.weight ?? 100,
       enabled: payload?.enabled ?? true,
+      injectIncludeUsage: payload?.injectIncludeUsage ?? true,
       modelMap: payload?.modelMap ? { ...payload.modelMap } : {},
       timeoutMs: payload?.timeoutMs ?? 30_000,
       version: 1,
@@ -164,6 +165,7 @@ export function handleChannelAndPricingRoutes(
       if (payload.priority !== undefined) ch.priority = payload.priority;
       if (payload.weight !== undefined) ch.weight = payload.weight;
       if (payload.enabled !== undefined) ch.enabled = payload.enabled;
+      if (payload.injectIncludeUsage !== undefined) ch.injectIncludeUsage = payload.injectIncludeUsage;
       if (payload.modelMap !== undefined) ch.modelMap = { ...payload.modelMap };
       if (payload.timeoutMs !== undefined) ch.timeoutMs = payload.timeoutMs;
       ch.version += 1;
@@ -255,14 +257,22 @@ export function handleChannelAndPricingRoutes(
         !payload ||
         payload.inputNanoPer1m < 0 ||
         payload.outputNanoPer1m < 0 ||
+        (payload.cachedInputNanoPer1m !== undefined &&
+          payload.cachedInputNanoPer1m !== null &&
+          (!Number.isFinite(payload.cachedInputNanoPer1m) || payload.cachedInputNanoPer1m < 0)) ||
         !payload.displayName?.trim()
       ) {
         return store.errorResponse(400, "VALIDATION_FAILED", "模型定价参数不合法");
       }
+      const cachedInputNanoPer1m =
+        payload.cachedInputNanoPer1m !== undefined && payload.cachedInputNanoPer1m !== null
+          ? Math.trunc(payload.cachedInputNanoPer1m)
+          : null;
       const existing = store.pricings.find((p) => p.modelId === modelId);
       if (existing) {
         existing.displayName = payload.displayName.trim();
         existing.inputNanoPer1m = Math.trunc(payload.inputNanoPer1m);
+        existing.cachedInputNanoPer1m = cachedInputNanoPer1m;
         existing.outputNanoPer1m = Math.trunc(payload.outputNanoPer1m);
         existing.enabled = payload.enabled;
         existing.updatedAtMs = now;
@@ -272,6 +282,7 @@ export function handleChannelAndPricingRoutes(
         modelId,
         displayName: payload.displayName.trim(),
         inputNanoPer1m: Math.trunc(payload.inputNanoPer1m),
+        cachedInputNanoPer1m,
         outputNanoPer1m: Math.trunc(payload.outputNanoPer1m),
         enabled: payload.enabled,
         updatedAtMs: now,

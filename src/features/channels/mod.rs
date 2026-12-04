@@ -220,6 +220,7 @@ mod tests {
                 model_id: "gpt-4o-mini".to_string(),
                 display_name: "GPT-4o Mini".to_string(),
                 input_nano_per_1m: 150_000_000,
+                cached_input_nano_per_1m: None,
                 output_nano_per_1m: 600_000_000,
             }]
         );

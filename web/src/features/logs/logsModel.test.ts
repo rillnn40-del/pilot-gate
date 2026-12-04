@@ -29,6 +29,7 @@ function makeLog(overrides: Partial<UsageLogDto> & Pick<UsageLogDto, "id">): Usa
     statusCode: overrides.statusCode ?? 200,
     errorCode: overrides.errorCode ?? null,
     promptTokens: overrides.promptTokens ?? 120,
+    cachedTokens: overrides.cachedTokens ?? 0,
     completionTokens: overrides.completionTokens ?? 240,
     isEstimatedUsage: overrides.isEstimatedUsage ?? false,
     costNanoUsd: overrides.costNanoUsd ?? 162_000,
@@ -79,12 +80,14 @@ describe("logsModel pure calculations", () => {
         modelId: "gpt-4o",
         displayName: "GPT-4o",
         inputNanoPer1m: 2_500_000_000,
+        cachedInputNanoPer1m: 1_250_000_000,
         outputNanoPer1m: 10_000_000_000,
       },
       {
         modelId: "gpt-4o-mini",
         displayName: "GPT-4o mini",
         inputNanoPer1m: 150_000_000,
+        cachedInputNanoPer1m: 75_000_000,
         outputNanoPer1m: 600_000_000,
       },
     ];

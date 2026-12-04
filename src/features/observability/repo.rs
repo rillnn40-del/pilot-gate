@@ -54,6 +54,7 @@ pub(crate) struct NewUsageLog {
     pub status_code: i64,
     pub error_code: Option<String>,
     pub prompt_tokens: i64,
+    pub cached_tokens: i64,
     pub completion_tokens: i64,
     pub is_estimated_usage: bool,
     pub cost_nano_usd: i64,
@@ -83,9 +84,9 @@ pub(crate) async fn insert_usage_log_in_tx(
         "INSERT INTO usage_logs (
             id, request_id, user_id, virtual_key_id, virtual_key_mask,
             channel_id, channel_name, model, is_stream, status_code, error_code,
-            prompt_tokens, completion_tokens, is_estimated_usage, cost_nano_usd,
+            prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage, cost_nano_usd,
             ttft_ms, duration_ms, failover_attempts, created_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&log.id)
     .bind(&log.request_id)
@@ -99,6 +100,7 @@ pub(crate) async fn insert_usage_log_in_tx(
     .bind(log.status_code)
     .bind(&log.error_code)
     .bind(log.prompt_tokens)
+    .bind(log.cached_tokens)
     .bind(log.completion_tokens)
     .bind(i64::from(log.is_estimated_usage))
     .bind(log.cost_nano_usd)
@@ -227,6 +229,7 @@ fn parse_usage_log_row(row: &SqliteRow) -> Result<UsageLogDto, sqlx::Error> {
         status_code: row.try_get("status_code")?,
         error_code: row.try_get("error_code")?,
         prompt_tokens: row.try_get("prompt_tokens")?,
+        cached_tokens: row.try_get("cached_tokens")?,
         completion_tokens: row.try_get("completion_tokens")?,
         is_estimated_usage: is_est_raw != 0,
         cost_nano_usd: row.try_get("cost_nano_usd")?,
@@ -245,7 +248,7 @@ pub(super) async fn query_usage_logs_page(
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT id, request_id, user_id, virtual_key_id, virtual_key_mask,
                 channel_id, channel_name, model, is_stream, status_code, error_code,
-                prompt_tokens, completion_tokens, is_estimated_usage, cost_nano_usd,
+                prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage, cost_nano_usd,
                 ttft_ms, duration_ms, failover_attempts, created_at_ms
          FROM usage_logs
          WHERE 1 = 1",

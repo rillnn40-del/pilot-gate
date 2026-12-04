@@ -24,12 +24,14 @@ const SAMPLE_MODELS: AvailableModelDto[] = [
     modelId: "gpt-4o-mini",
     displayName: "GPT-4o mini",
     inputNanoPer1m: 150_000_000,
+    cachedInputNanoPer1m: 75_000_000,
     outputNanoPer1m: 600_000_000,
   },
   {
     modelId: "deepseek-r1",
     displayName: "DeepSeek R1",
     inputNanoPer1m: 550_000_000,
+    cachedInputNanoPer1m: 140_000_000,
     outputNanoPer1m: 2_190_000_000,
   },
 ];
@@ -111,6 +113,7 @@ describe("playgroundModel — SSE 跨 TCP chunk 半行拼接解析器", () => {
         ttftMs: 92,
         durationMs: 410,
         promptTokens: 18,
+        cachedTokens: 0,
         completionTokens: 32,
         isEstimatedUsage: false,
         costNanoUsd: 45600,
@@ -199,6 +202,7 @@ describe("playgroundModel — 7 态状态机转换与异常断流 interrupted �
         ttftMs: 88,
         durationMs: 360,
         promptTokens: 12,
+        cachedTokens: 0,
         completionTokens: 20,
         isEstimatedUsage: true,
         costNanoUsd: 19_200,
@@ -311,6 +315,7 @@ describe("playgroundModel — 元信息胶囊无值不占位与禁 NaN 保护", 
         ttftMs: 94,
         durationMs: 420,
         promptTokens: 24,
+        cachedTokens: 12,
         completionTokens: 68,
         isEstimatedUsage: true,
         costNanoUsd: 45_600,
@@ -324,6 +329,7 @@ describe("playgroundModel — 元信息胶囊无值不占位与禁 NaN 保护", 
     expect(serialized).not.toContain("NaN");
     expect(capsules.some((c) => c.id === "tps")).toBe(false);
     expect(capsules.find((c) => c.id === "tokens")?.value).toContain("兜底估算");
+    expect(capsules.find((c) => c.id === "tokens")?.value).toContain("缓存 12");
     expect(capsules.find((c) => c.id === "cost")?.value).toBe("$0.000046");
   });
 });

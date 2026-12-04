@@ -121,6 +121,7 @@ mod tests {
             ttft_ms: 85,
             duration_ms: 410,
             prompt_tokens: 18,
+            cached_tokens: 10,
             completion_tokens: 42,
             is_estimated_usage: false,
             cost_nano_usd: 12_345,
@@ -130,6 +131,7 @@ mod tests {
         assert_eq!(ev_done, "done");
         let done_val: Value = serde_json::from_str(&data_done).unwrap();
         assert_eq!(done_val["costNanoUsd"], 12_345);
+        assert_eq!(done_val["cachedTokens"], 10);
         assert_eq!(done_val["tps"], 0.0);
 
         let (ev_err, data_err) = encode_playground_sse_frame(PlaygroundStreamEvent::Error {

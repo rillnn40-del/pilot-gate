@@ -107,6 +107,7 @@ export function useTogglePricingMutation() {
       upsertAdminPricing(pricing.modelId, {
         displayName: pricing.displayName,
         inputNanoPer1m: pricing.inputNanoPer1m,
+        cachedInputNanoPer1m: pricing.cachedInputNanoPer1m,
         outputNanoPer1m: pricing.outputNanoPer1m,
         enabled,
       }),

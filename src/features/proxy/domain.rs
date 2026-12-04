@@ -19,6 +19,20 @@ pub(super) struct ParsedChatRequest {
     pub raw_body: Map<String, Value>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ParsedEmbeddingsRequest {
+    pub logical_model: String,
+    pub prompt_bytes: usize,
+    pub raw_body: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ExactTokenUsage {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct SseFrameDelta {
     pub content: Option<String>,
@@ -27,16 +41,45 @@ pub(super) struct SseFrameDelta {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ParsedNonStreamCompletion {
-    pub exact_usage: Option<(u64, u64)>,
+    pub exact_usage: Option<ExactTokenUsage>,
     pub completion_bytes: usize,
     pub content: Option<String>,
     pub reasoning: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PromptTokensDetailsProbe {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SseUsageProbe {
     prompt_tokens: u64,
+    #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetailsProbe>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+}
+
+impl SseUsageProbe {
+    fn into_exact_usage(self) -> ExactTokenUsage {
+        let raw_cached = self
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(self.prompt_cache_hit_tokens)
+            .or(self.cache_read_input_tokens)
+            .unwrap_or(0);
+        ExactTokenUsage {
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: raw_cached.min(self.prompt_tokens),
+            completion_tokens: self.completion_tokens,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,7 +171,7 @@ struct NonStreamCompletionProbe {
 pub(super) struct SseUsageAccumulator {
     line_buf: Vec<u8>,
     line_overflowed: bool,
-    exact_usage: Option<(u64, u64)>,
+    exact_usage: Option<ExactTokenUsage>,
     emitted_completion_bytes: usize,
 }
 
@@ -197,7 +240,7 @@ impl SseUsageAccumulator {
 
         let probe: SseChunkProbe = serde_json::from_str(data_part).ok()?;
         if let Some(usage) = probe.usage {
-            self.exact_usage = Some((usage.prompt_tokens, usage.completion_tokens));
+            self.exact_usage = Some(usage.into_exact_usage());
         }
 
         let mut content_acc = String::new();
@@ -244,7 +287,7 @@ impl SseUsageAccumulator {
         }
     }
 
-    pub(super) fn exact_usage(&self) -> Option<(u64, u64)> {
+    pub(super) fn exact_usage(&self) -> Option<ExactTokenUsage> {
         self.exact_usage
     }
 
@@ -387,6 +430,7 @@ pub(super) fn build_upstream_payload(
     raw_body: &Map<String, Value>,
     upstream_model: &str,
     is_stream: bool,
+    inject_include_usage: bool,
 ) -> Result<Vec<u8>, OpenAiError> {
     let mut outbound = raw_body.clone();
     outbound.insert(
@@ -396,15 +440,17 @@ pub(super) fn build_upstream_payload(
 
     if is_stream {
         outbound.insert("stream".to_string(), Value::Bool(true));
-        match outbound.get_mut("stream_options") {
-            Some(Value::Object(opts)) => {
-                opts.insert("include_usage".to_string(), Value::Bool(true));
-            }
-            _ => {
-                outbound.insert(
-                    "stream_options".to_string(),
-                    json!({ "include_usage": true }),
-                );
+        if inject_include_usage {
+            match outbound.get_mut("stream_options") {
+                Some(Value::Object(opts)) => {
+                    opts.insert("include_usage".to_string(), Value::Bool(true));
+                }
+                _ => {
+                    outbound.insert(
+                        "stream_options".to_string(),
+                        json!({ "include_usage": true }),
+                    );
+                }
             }
         }
     }
@@ -413,12 +459,146 @@ pub(super) fn build_upstream_payload(
         .map_err(|_| OpenAiError::internal("Failed to serialize upstream request payload"))
 }
 
+pub(super) fn parse_embeddings_request(
+    bytes: &[u8],
+) -> Result<ParsedEmbeddingsRequest, OpenAiError> {
+    if bytes.is_empty() {
+        return Err(OpenAiError::bad_request("Request body must not be empty"));
+    }
+    if bytes.len() > MAX_CHAT_REQUEST_BYTES {
+        return Err(OpenAiError::bad_request(
+            "Request body exceeds maximum allowed size (8 MiB)",
+        ));
+    }
+
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|err| OpenAiError::bad_request(format!("Malformed JSON request body: {err}")))?;
+
+    let Value::Object(raw_body) = root else {
+        return Err(OpenAiError::bad_request(
+            "Request body must be a JSON object",
+        ));
+    };
+
+    let logical_model = raw_body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty()
+                && m.chars().count() <= MAX_MODEL_NAME_CHARS
+                && !m.chars().any(char::is_control)
+        })
+        .ok_or_else(|| {
+            OpenAiError::bad_request("Field 'model' is required and must be a valid string")
+        })?
+        .to_string();
+
+    let Some(input_val) = raw_body.get("input") else {
+        return Err(OpenAiError::bad_request("Field 'input' is required"));
+    };
+
+    let prompt_bytes = extract_embeddings_input_bytes(input_val)?;
+
+    Ok(ParsedEmbeddingsRequest {
+        logical_model,
+        prompt_bytes,
+        raw_body,
+    })
+}
+
+pub(super) fn extract_embeddings_input_bytes(input_val: &Value) -> Result<usize, OpenAiError> {
+    match input_val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return Err(OpenAiError::bad_request(
+                    "Field 'input' string must not be empty",
+                ));
+            }
+            Ok(s.len())
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(OpenAiError::bad_request(
+                    "Field 'input' array must not be empty",
+                ));
+            }
+            if arr.iter().all(Value::is_string) {
+                let mut total = 0_usize;
+                for item in arr {
+                    let Some(s) = item.as_str().filter(|s| !s.is_empty()) else {
+                        return Err(OpenAiError::bad_request(
+                            "Field 'input' string array must not contain empty strings",
+                        ));
+                    };
+                    total = total.saturating_add(s.len());
+                }
+                return Ok(total);
+            }
+            if arr.iter().all(|v| v.as_u64().is_some()) {
+                return Ok(arr.len().saturating_mul(4));
+            }
+            if arr.iter().all(Value::is_array) {
+                let mut total_toks = 0_usize;
+                for sub in arr {
+                    let Some(tokens) = sub.as_array().filter(|t| !t.is_empty()) else {
+                        return Err(OpenAiError::bad_request(
+                            "Field 'input' token batch must not contain empty arrays",
+                        ));
+                    };
+                    if !tokens.iter().all(|v| v.as_u64().is_some()) {
+                        return Err(OpenAiError::bad_request(
+                            "Field 'input' token arrays must contain non-negative integers",
+                        ));
+                    }
+                    total_toks = total_toks.saturating_add(tokens.len());
+                }
+                return Ok(total_toks.saturating_mul(4));
+            }
+            Err(OpenAiError::bad_request(
+                "Field 'input' must be a non-empty string, string array, or token integer array",
+            ))
+        }
+        _ => Err(OpenAiError::bad_request(
+            "Field 'input' must be a non-empty string, string array, or token integer array",
+        )),
+    }
+}
+
+pub(super) fn build_embeddings_upstream_payload(
+    raw_body: &Map<String, Value>,
+    upstream_model: &str,
+) -> Result<Vec<u8>, OpenAiError> {
+    let mut outbound = raw_body.clone();
+    outbound.insert(
+        "model".to_string(),
+        Value::String(upstream_model.to_string()),
+    );
+    serde_json::to_vec(&Value::Object(outbound))
+        .map_err(|_| OpenAiError::internal("Failed to serialize upstream embeddings payload"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EmbeddingsResponseProbe {
+    #[serde(default)]
+    usage: Option<SseUsageProbe>,
+}
+
+pub(super) fn extract_embeddings_usage(body: &[u8]) -> Option<ExactTokenUsage> {
+    let probe: EmbeddingsResponseProbe = serde_json::from_slice(body).ok()?;
+    probe.usage.map(|u| {
+        let mut exact = u.into_exact_usage();
+        exact.completion_tokens = 0;
+        exact
+    })
+}
+
 pub(super) fn extract_non_stream_usage_and_deltas(body: &[u8]) -> ParsedNonStreamCompletion {
     let Ok(probe) = serde_json::from_slice::<NonStreamCompletionProbe>(body) else {
         return ParsedNonStreamCompletion::default();
     };
 
-    let exact_usage = probe.usage.map(|u| (u.prompt_tokens, u.completion_tokens));
+    let exact_usage = probe.usage.map(SseUsageProbe::into_exact_usage);
     let mut completion_bytes = 0_usize;
     let mut content_acc = String::new();
     let mut reasoning_acc = String::new();
@@ -529,11 +709,25 @@ mod tests {
         assert_eq!(parsed.prompt_bytes, 12);
 
         let rewritten_bytes =
-            build_upstream_payload(&parsed.raw_body, "gpt-4o-2024-11-20", true).unwrap();
+            build_upstream_payload(&parsed.raw_body, "gpt-4o-2024-11-20", true, true).unwrap();
         let rewritten: Value = serde_json::from_slice(&rewritten_bytes).unwrap();
         assert_eq!(rewritten["model"], "gpt-4o-2024-11-20");
         assert_eq!(rewritten["stream_options"]["include_usage"], true);
         assert_eq!(rewritten["stream_options"]["custom_flag"], true);
+
+        // When inject_include_usage is false, stream_options is left untouched (or absent)
+        let strict_req_bytes = serde_json::to_vec(&json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Hello world!"}],
+            "stream": true
+        }))
+        .unwrap();
+        let parsed_strict = parse_chat_completions_request(&strict_req_bytes).unwrap();
+        let strict_out_bytes =
+            build_upstream_payload(&parsed_strict.raw_body, "gpt-4o-strict", true, false).unwrap();
+        let strict_out: Value = serde_json::from_slice(&strict_out_bytes).unwrap();
+        assert_eq!(strict_out["model"], "gpt-4o-strict");
+        assert!(strict_out.get("stream_options").is_none());
 
         // Non-streaming must NOT inject stream_options
         let non_stream_req = serde_json::to_vec(&json!({
@@ -544,7 +738,8 @@ mod tests {
         let parsed_ns = parse_chat_completions_request(&non_stream_req).unwrap();
         assert!(!parsed_ns.is_stream);
         let ns_bytes =
-            build_upstream_payload(&parsed_ns.raw_body, "gpt-4o-mini-upstream", false).unwrap();
+            build_upstream_payload(&parsed_ns.raw_body, "gpt-4o-mini-upstream", false, true)
+                .unwrap();
         let ns_val: Value = serde_json::from_slice(&ns_bytes).unwrap();
         assert_eq!(ns_val["model"], "gpt-4o-mini-upstream");
         assert!(ns_val.get("stream_options").is_none());
@@ -584,7 +779,43 @@ mod tests {
             acc.emitted_completion_bytes(),
             "先思考".len() + "你好世界".len()
         );
-        assert_eq!(acc.exact_usage(), Some((19, 7)));
+        assert_eq!(
+            acc.exact_usage(),
+            Some(ExactTokenUsage {
+                prompt_tokens: 19,
+                cached_tokens: 0,
+                completion_tokens: 7,
+            })
+        );
+
+        // Verify OpenAI / DeepSeek / Aggregator cache token field extraction & clamping
+        let ds_body = serde_json::to_vec(&json!({
+            "choices": [],
+            "usage": { "prompt_tokens": 50, "prompt_cache_hit_tokens": 35, "completion_tokens": 10 }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_non_stream_usage_and_deltas(&ds_body).exact_usage,
+            Some(ExactTokenUsage {
+                prompt_tokens: 50,
+                cached_tokens: 35,
+                completion_tokens: 10,
+            })
+        );
+
+        let agg_body = serde_json::to_vec(&json!({
+            "choices": [],
+            "usage": { "prompt_tokens": 20, "cache_read_input_tokens": 99, "completion_tokens": 5 }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_non_stream_usage_and_deltas(&agg_body).exact_usage,
+            Some(ExactTokenUsage {
+                prompt_tokens: 20,
+                cached_tokens: 20, // clamped to <= prompt_tokens
+                completion_tokens: 5,
+            })
+        );
     }
 
     #[test]

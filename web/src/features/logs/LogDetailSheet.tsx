@@ -213,12 +213,20 @@ export function LogDetailSheet({ open, logSnapshot, onOpenChange }: LogDetailShe
                   </dd>
                 </div>
                 <div className="flex flex-col gap-1">
+                  <dt className="text-muted-foreground">缓存命中 Tokens</dt>
+                  <dd className="font-mono tabular-nums text-foreground">
+                    {logSnapshot.cachedTokens > 0
+                      ? formatInteger(logSnapshot.cachedTokens)
+                      : "—"}
+                  </dd>
+                </div>
+                <div className="flex flex-col gap-1">
                   <dt className="text-muted-foreground">输出 Completion Tokens</dt>
                   <dd className="font-mono tabular-nums text-foreground">
                     {formatInteger(logSnapshot.completionTokens)}
                   </dd>
                 </div>
-                <div className="col-span-2 flex items-center justify-between border-t pt-2.5">
+                <div className="flex flex-col gap-1">
                   <dt className="text-muted-foreground">
                     总计 Token（{logSnapshot.isEstimatedUsage ? "流中断字节估算" : "上游精确回报"}）
                   </dt>

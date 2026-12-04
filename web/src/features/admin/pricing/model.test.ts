@@ -18,6 +18,7 @@ function makePricing(overrides: Partial<ModelPricingDto> = {}): ModelPricingDto 
     modelId: "gpt-4o-mini",
     displayName: "GPT-4o mini",
     inputNanoPer1m: 150_000_000,
+    cachedInputNanoPer1m: null,
     outputNanoPer1m: 600_000_000,
     enabled: true,
     updatedAtMs: 1_764_842_400_000,

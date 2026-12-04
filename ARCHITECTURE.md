@@ -12,7 +12,7 @@ Pilot Gate 在单一进程与端口上同时承载两个物理隔离的 HTTP 平
 flowchart LR
     Client["OpenAI SDK / 下游应用"] -->|"Bearer sk-pilot-..."| DataPlane["数据面 /v1/*"]
     Browser["管理员 / 租户浏览器"] -->|"HttpOnly Cookie (Path=/console) + CSP Nonce"| ControlPlane["管控面 /console/*"]
-    DataPlane --> Guard["SHA-256 鉴权 + Governor RPM + 两级余额预检"]
+    DataPlane --> Guard["SHA-256 鉴权 + Governor RPM + 两级余额与在途并发预检"]
     Guard --> Router["优先级 -> 权重 -> 号池轮询 (首包前 429/5xx 故障切换)"]
     Router --> Upstream["外部 OpenAI 兼容端点 / --dev 进程内 mock://"]
     Upstream -->|"流结束后 <5ms BEGIN IMMEDIATE"| WriterPool["SQLite 单写池 (max_conns=1)"]
@@ -21,7 +21,7 @@ flowchart LR
     WriterPool -->|"脱敏事件摘要"| LiveBus["tokio::sync::broadcast -> 管理端 1Hz SSE"]
 ```
 
-- **数据面（`/v1/models`, `/v1/chat/completions`）**：仅认 `Authorization: Bearer sk-pilot-...`，不读取 Cookie，免疫跨站请求伪造。
+- **数据面（`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`）**：仅认 `Authorization: Bearer sk-pilot-...`，不读取 Cookie，免疫跨站请求伪造；仅在 `/v1` 子树内局部挂载无凭据（禁止 `allow_credentials(true)`）的 `CorsLayer`，放行浏览器端直连 SDK 的 `OPTIONS` 预检，绝不外溢至管控面。
 - **管控面（`{ADMIN_PATH}/*`，默认 `/console`）**：托管单包内嵌 SPA 静态资源与 `{ADMIN_PATH}/api/*` 接口，会话 Cookie 的 `Path` 严格收敛于 `{ADMIN_PATH}`，写操作强制执行 `Origin`（缺失时降级校验 `Referer`）对 `Host` 同源与 `X-CSRF-Token` 双重校验，并统一注入防点击劫持与禁索引安全响应头（`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex, nofollow`）。
 
 ---
@@ -36,30 +36,34 @@ pilot-gate/
 ├── Cargo.toml                     # Rust Edition 2024 单包配置（含 [lints] 反 unwrap/unsafe 门禁）
 ├── build.rs                       # 前端产物变更监控钩子（防 rust-embed 增量编译缓存陈旧资源）
 ├── rust-toolchain.toml            # 固定稳定工具链及 rustfmt/clippy 组件
-├── .editorconfig / .gitignore     # 跨平台 LF 换行锁与防敏感文件误提交基线
-├── .env.example                   # 生产态必填环境变量契约示例
+├── LICENSE                        # MIT 开源许可证
+├── Dockerfile / docker-compose.yml # 三阶段 distroless:nonroot (65532) 容器化构建与编排
+├── .github/workflows/ci.yml       # Linux + Windows 双平台自动化门禁与 Playwright 终验流水线
+├── .editorconfig / .gitattributes # 跨平台 LF 换行锁（强制 *.sh 纯 LF）与 .gitignore 基线
+├── .env.example                   # 生产态必填与运行态防护环境变量契约示例
 ├── scripts/
-│   └── verify.ps1                 # 全栈确定性一键验收门禁脚本
-├── migrations/                    # sqlx 顺序只读 SQLite 迁移脚本
+│   ├── verify.ps1                 # Windows PowerShell 全栈确定性一键验收门禁脚本
+│   └── verify.sh                  # Linux / macOS POSIX 全栈确定性一键验收门禁脚本
+├── migrations/                    # sqlx 顺序只读 SQLite 迁移脚本（0001 基线 + 0002 增量扩展）
 ├── src/
-│   ├── main.rs                    # 唯一入口：强类型配置校验、双池建立、信号监听与优雅停机
-│   ├── app.rs                     # 路由总装（含 GET / 动态引导）、RequestId 作用域 / Trace / 安全响应头中间件
+│   ├── main.rs                    # 唯一入口：强类型配置校验、双池建立、后台维护协程、信号监听与优雅停机
+│   ├── app.rs                     # 路由总装（/v1 局部 CORS + /console 严格同源）、RequestId / 安全头与定时小批清理
 │   ├── shared/                    # 零业务反向依赖的深模块底座（严禁建杂糅 utils/）
-│   │   ├── config.rs              # clap CLI + Env 解析与生产 Fail-closed 校验
+│   │   ├── config.rs              # clap CLI + Env 解析、受信任代理 CIDR 与在途并发/日志保留期校验
 │   │   ├── db.rs                  # SQLite 六项 PRAGMA、多读池与单写池封装
 │   │   ├── crypto.rs              # Argon2id、AES-256-GCM、SHA-256 与密钥掩码
 │   │   ├── error.rs               # 对偶前端 L1 的错误信封（含 serverNowMs 时钟校准字段）
-│   │   ├── money.rs               # i64/i128 纳美元向上取整算术与断流兜底 Token 估算
-│   │   ├── ssrf.rs                # 上游 URL 预检与 reqwest 连接层 SsrfSafeDnsResolver（防 DNS 重绑定 TOCTOU）
+│   │   ├── money.rs               # i64/i128 纳美元向上取整算术、Prompt Caching 折扣分拆与断流兜底估算
+│   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层单次解析 SsrfSafeDnsResolver（零双查 TOCTOU）
 │   │   └── embedded_spa.rs        # rust-embed 托管、双斜杠归一化、全局 __CSP_NONCE__ 注入与防穿越/防吞 404
 │   └── features/                  # 垂直业务切片（内聚领域纯函数 + SQL + Handler）
-│       ├── auth/                  # 邀请码开户、会话 Cookie、CSRF 守卫、/api/bootstrap 首屏合一
-│       ├── billing/               # 钱包账本、兑换码原子核销、管理员调额、分桶统计
-│       ├── keys/                  # 虚拟子 Key 生命周期、乐观锁 version、governor 内存限流
-│       ├── channels/              # 渠道与加密 Key 号池、模型单价目录、选路与冷却熔断状态机
-│       ├── proxy/                 # /v1 转发、include_usage 注入、首包前重试、mock:// 仿真器
-│       └── observability/         # 键集游标日志、Playground 对偶流、管理端 15s 心跳实时 SSE
-├── tests/                         # 真实 SQLite 并发事务、代理全链路与对抗式安全审计集成测试（slice0..slice7）
+│       ├── auth/                  # 邀请码开户、受信任代理真实 IP 限流、会话 Cookie、CSRF 守卫、过期会话小批清理
+│       ├── billing/               # 钱包账本（永久保留不自动裁剪）、兑换码原子核销、管理员调额、分桶统计
+│       ├── keys/                  # 虚拟子 Key 生命周期、乐观锁、governor RPM 限流与 UserInFlightLimiter 并发软水位线
+│       ├── channels/              # 渠道（含 inject_include_usage 开关）与加密号池、含缓存折扣单价的模型目录、熔断选路
+│       ├── proxy/                 # /v1/models + /chat/completions + /embeddings 转发、Prompt Cache 提取、mock:// 仿真器
+│       └── observability/         # 键集游标日志（含 cached_tokens 与超期小批清理）、Playground 对偶流、1Hz 实时 SSE
+├── tests/                         # 真实 SQLite 并发事务、代理全链路、运行态加固与 Slice 8 集成测试
 ├── docs/
 │   ├── spec.md                    # 业务与安全需求规格基线
 │   ├── contracts.md               # 前后端与有状态 Mock 唯一协议契约
@@ -89,15 +93,15 @@ pilot-gate/
 | SQLite 表 | 唯一归属切片 | 跨切片暴露的典型 `pub(crate)` 窄契约 |
 |---|---|---|
 | `users` | `features/auth` | 会话身份提取器、账户状态/余额预检、管理端用户列表与事务内余额原子增减 |
-| `sessions` | `features/auth` | Cookie 会话签发/校验/吊销、CSRF Token 验证（完全内部封装，不外泄表细节） |
+| `sessions` | `features/auth` | Cookie 会话签发/校验/吊销、CSRF Token 验证、后台定时 `LIMIT 500` 过期会话清理 |
 | `invite_codes` | `features/auth` | 注册事务内原子核销邀请码、管理端批量签发与列表查询 |
 | `redemption_codes` | `features/billing` | 兑换码 `BEGIN IMMEDIATE` 原子核销、管理端批量签发与核销追踪 |
-| `wallet_ledger` | `features/billing` | 账本流水查询、分桶统计聚合、事务内追加充值/调额/代理消费流水 |
-| `virtual_keys` | `features/keys` | `sk-pilot-...` SHA-256 鉴权预检、按 Key `governor` RPM 限流、归属校验、事务内累加 `quota_used_nano_usd` |
-| `channels` | `features/channels` | 优先级→权重健康选路快照、健康渠道计数（供 `/api/bootstrap`） |
+| `wallet_ledger` | `features/billing` | 账本流水查询、分桶统计聚合、事务内追加充值/调额/代理消费流水（永久保留，禁自动清理） |
+| `virtual_keys` | `features/keys` | `sk-pilot-...` SHA-256 鉴权预检、按 Key `governor` RPM 限流、按租户在途并发软水位线守卫、事务内累加 `quota_used_nano_usd` |
+| `channels` | `features/channels` | 优先级→权重健康选路快照（含 `inject_include_usage` 开关）、健康渠道计数（供 `/api/bootstrap`） |
 | `channel_keys` | `features/channels` | 上游密钥解密借用（仅限 `proxy` 出站瞬间）、`429/5xx` 退避冷却标记与成功复位 |
-| `model_pricings` | `features/channels` | 活跃模型目录与百万 Token 定价查询（供 `/api/bootstrap`、`/v1/models` 与 `proxy` 结算） |
-| `usage_logs` | `features/observability` | 事务内脱敏调用日志写入、实时监控 `broadcast` 推送、键集游标分页查询与今日汇总统计 |
+| `model_pricings` | `features/channels` | 活跃模型目录与百万 Token 标准/缓存命中折扣定价查询（供 `/api/bootstrap`、`/v1/models` 与 `proxy` 结算） |
+| `usage_logs` | `features/observability` | 事务内脱敏调用日志写入（含 `cached_tokens`）、实时监控 `broadcast` 推送、键集游标分页查询、今日汇总与超期小批清理 |
 
 ---
 

@@ -30,6 +30,12 @@ pub fn router() -> Router<AppState> {
                 domain::MAX_CHAT_REQUEST_BYTES + 1,
             )),
         )
+        .route(
+            "/embeddings",
+            post(http::embeddings_handler).layer(axum::extract::DefaultBodyLimit::max(
+                domain::MAX_CHAT_REQUEST_BYTES + 1,
+            )),
+        )
 }
 
 #[cfg(test)]
