@@ -34,6 +34,7 @@ pub(super) struct SettlementInput {
     pub prompt_bytes: usize,
     pub emitted_completion_bytes: usize,
     pub exact_usage: Option<ExactTokenUsage>,
+    pub partial_prompt_usage: Option<(u64, u64)>,
     pub ttft_ms: i64,
     pub duration_ms: i64,
     pub failover_attempts: i64,
@@ -82,14 +83,20 @@ pub(super) async fn settle_completed_request(
 ) -> Result<SettlementOutcome, ApiError> {
     let _settlement_guard = state.track_settlement();
     let (prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage) =
-        match input.exact_usage {
-            Some(u) => (
+        match (input.exact_usage, input.partial_prompt_usage) {
+            (Some(u), _) => (
                 u.prompt_tokens,
                 u.cached_tokens.min(u.prompt_tokens),
                 u.completion_tokens,
                 false,
             ),
-            None => (
+            (None, Some((pt, ct))) => (
+                pt,
+                ct.min(pt),
+                estimate_tokens_from_bytes(input.emitted_completion_bytes),
+                true,
+            ),
+            (None, None) => (
                 estimate_tokens_from_bytes(input.prompt_bytes),
                 0,
                 estimate_tokens_from_bytes(input.emitted_completion_bytes),

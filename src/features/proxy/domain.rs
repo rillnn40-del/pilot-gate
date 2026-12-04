@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, header};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::shared::error::OpenAiError;
+use crate::shared::error::{AnthropicError, OpenAiError};
 
 pub(super) const MAX_CHAT_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_NON_STREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -26,6 +26,39 @@ pub(super) struct ParsedEmbeddingsRequest {
     pub prompt_bytes: usize,
     pub preflight_input_bytes: usize,
     pub raw_body: Map<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ParsedResponsesRequest {
+    pub logical_model: String,
+    pub is_stream: bool,
+    pub prompt_bytes: usize,
+    pub preflight_input_bytes: usize,
+    pub raw_body: Map<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ParsedAnthropicMessagesRequest {
+    pub logical_model: String,
+    pub is_stream: bool,
+    pub prompt_bytes: usize,
+    pub preflight_input_bytes: usize,
+    pub raw_body: Map<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ParsedAnthropicCountTokensRequest {
+    pub logical_model: String,
+    pub prompt_bytes: usize,
+    pub raw_body: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SseProtocol {
+    #[default]
+    OpenAiChat,
+    OpenAiResponses,
+    AnthropicMessages,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -171,15 +204,27 @@ struct NonStreamCompletionProbe {
 
 #[derive(Debug, Default)]
 pub(super) struct SseUsageAccumulator {
+    protocol: SseProtocol,
     line_buf: Vec<u8>,
     line_overflowed: bool,
     exact_usage: Option<ExactTokenUsage>,
+    anthropic_prompt_tokens: Option<u64>,
+    anthropic_cached_tokens: u64,
+    anthropic_output_tokens: Option<u64>,
     emitted_completion_bytes: usize,
 }
 
 impl SseUsageAccumulator {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn with_protocol(protocol: SseProtocol) -> Self {
+        Self {
+            protocol,
+            ..Self::default()
+        }
     }
 
     pub(super) fn feed_bytes(&mut self, chunk: &[u8]) -> Vec<SseFrameDelta> {
@@ -203,13 +248,15 @@ impl SseUsageAccumulator {
             }
 
             if ends_with_nl {
+                let mut line_buf = std::mem::take(&mut self.line_buf);
                 if !self.line_overflowed
-                    && !self.line_buf.is_empty()
-                    && let Some(delta) = self.process_complete_line()
+                    && !line_buf.is_empty()
+                    && let Some(delta) = self.process_complete_line(&line_buf)
                 {
                     deltas.push(delta);
                 }
-                self.line_buf.clear();
+                line_buf.clear();
+                self.line_buf = line_buf;
                 self.line_overflowed = false;
             }
         }
@@ -218,19 +265,21 @@ impl SseUsageAccumulator {
 
     pub(super) fn finish(&mut self) -> Vec<SseFrameDelta> {
         let mut deltas = Vec::new();
+        let mut line_buf = std::mem::take(&mut self.line_buf);
         if !self.line_overflowed
-            && !self.line_buf.is_empty()
-            && let Some(delta) = self.process_complete_line()
+            && !line_buf.is_empty()
+            && let Some(delta) = self.process_complete_line(&line_buf)
         {
             deltas.push(delta);
         }
-        self.line_buf.clear();
+        line_buf.clear();
+        self.line_buf = line_buf;
         self.line_overflowed = false;
         deltas
     }
 
-    fn process_complete_line(&mut self) -> Option<SseFrameDelta> {
-        let mut slice = self.line_buf.as_slice();
+    fn process_complete_line(&mut self, raw_line: &[u8]) -> Option<SseFrameDelta> {
+        let mut slice = raw_line;
         if let Some(stripped) = slice.strip_suffix(b"\r") {
             slice = stripped;
         }
@@ -240,6 +289,14 @@ impl SseUsageAccumulator {
             return None;
         }
 
+        match self.protocol {
+            SseProtocol::OpenAiChat => self.process_openai_chat_data(data_part),
+            SseProtocol::OpenAiResponses => self.process_openai_responses_data(data_part),
+            SseProtocol::AnthropicMessages => self.process_anthropic_messages_data(data_part),
+        }
+    }
+
+    fn process_openai_chat_data(&mut self, data_part: &str) -> Option<SseFrameDelta> {
         let probe: SseChunkProbe = serde_json::from_str(data_part).ok()?;
         if let Some(usage) = probe.usage {
             self.exact_usage = Some(usage.into_exact_usage());
@@ -289,8 +346,155 @@ impl SseUsageAccumulator {
         }
     }
 
+    fn process_openai_responses_data(&mut self, data_part: &str) -> Option<SseFrameDelta> {
+        let probe: Value = serde_json::from_str(data_part).ok()?;
+        let ev_type = probe.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match ev_type {
+            "response.output_text.delta" => {
+                let d = probe
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                self.emitted_completion_bytes =
+                    self.emitted_completion_bytes.saturating_add(d.len());
+                Some(SseFrameDelta {
+                    content: Some(d.to_string()),
+                    reasoning: None,
+                })
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let d = probe
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                self.emitted_completion_bytes =
+                    self.emitted_completion_bytes.saturating_add(d.len());
+                Some(SseFrameDelta {
+                    content: None,
+                    reasoning: Some(d.to_string()),
+                })
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(d) = probe
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.emitted_completion_bytes =
+                        self.emitted_completion_bytes.saturating_add(d.len());
+                }
+                None
+            }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                if let Some(u_val) = probe
+                    .get("response")
+                    .and_then(|r| r.get("usage"))
+                    .or_else(|| probe.get("usage"))
+                    && let Some(exact) = parse_responses_usage_value(u_val)
+                {
+                    self.exact_usage = Some(exact);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn process_anthropic_messages_data(&mut self, data_part: &str) -> Option<SseFrameDelta> {
+        let probe: Value = serde_json::from_str(data_part).ok()?;
+        let ev_type = probe.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match ev_type {
+            "message_start" => {
+                if let Some(u_val) = probe.get("message").and_then(|m| m.get("usage")) {
+                    let (pt, ct, _) = parse_anthropic_usage_fields(u_val);
+                    self.anthropic_prompt_tokens = Some(pt);
+                    self.anthropic_cached_tokens = ct;
+                }
+                None
+            }
+            "content_block_delta" => {
+                let delta = probe.get("delta")?;
+                let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                match delta_type {
+                    "text_delta" => {
+                        let text = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())?;
+                        self.emitted_completion_bytes =
+                            self.emitted_completion_bytes.saturating_add(text.len());
+                        Some(SseFrameDelta {
+                            content: Some(text.to_string()),
+                            reasoning: None,
+                        })
+                    }
+                    "thinking_delta" => {
+                        let thinking = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())?;
+                        self.emitted_completion_bytes =
+                            self.emitted_completion_bytes.saturating_add(thinking.len());
+                        Some(SseFrameDelta {
+                            content: None,
+                            reasoning: Some(thinking.to_string()),
+                        })
+                    }
+                    "input_json_delta" => {
+                        if let Some(pj) = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.emitted_completion_bytes =
+                                self.emitted_completion_bytes.saturating_add(pj.len());
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            "message_delta" => {
+                if let Some(u_val) = probe.get("usage") {
+                    if u_val.get("input_tokens").is_some()
+                        || u_val.get("cache_read_input_tokens").is_some()
+                        || u_val.get("cache_creation_input_tokens").is_some()
+                    {
+                        let (pt, ct, _) = parse_anthropic_usage_fields(u_val);
+                        if pt > 0 {
+                            self.anthropic_prompt_tokens = Some(pt);
+                            self.anthropic_cached_tokens = ct;
+                        }
+                    }
+                    if let Some(out_toks) = u_val.get("output_tokens").and_then(Value::as_u64) {
+                        self.anthropic_output_tokens = Some(out_toks);
+                        let pt = self.anthropic_prompt_tokens.unwrap_or(0);
+                        self.exact_usage = Some(ExactTokenUsage {
+                            prompt_tokens: pt,
+                            cached_tokens: self.anthropic_cached_tokens.min(pt),
+                            completion_tokens: out_toks,
+                        });
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn exact_usage(&self) -> Option<ExactTokenUsage> {
         self.exact_usage
+    }
+
+    pub(super) fn partial_prompt_usage(&self) -> Option<(u64, u64)> {
+        if self.exact_usage.is_none()
+            && let Some(pt) = self.anthropic_prompt_tokens
+        {
+            return Some((pt, self.anthropic_cached_tokens.min(pt)));
+        }
+        None
     }
 
     pub(super) fn emitted_completion_bytes(&self) -> usize {
@@ -298,33 +502,123 @@ impl SseUsageAccumulator {
     }
 }
 
-/// Strictly extracts `Authorization: Bearer <token>` on `/v1/*`, ignoring all cookies.
+fn parse_responses_usage_value(u_val: &Value) -> Option<ExactTokenUsage> {
+    let prompt_tokens = u_val.get("input_tokens").and_then(Value::as_u64)?;
+    let completion_tokens = u_val
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cached_tokens = u_val
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens);
+    Some(ExactTokenUsage {
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+    })
+}
+
+fn parse_anthropic_usage_fields(u_val: &Value) -> (u64, u64, u64) {
+    let input_tokens = u_val
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = u_val
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = u_val
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = u_val
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let prompt_tokens = input_tokens
+        .saturating_add(cache_creation)
+        .saturating_add(cache_read);
+    (prompt_tokens, cache_read.min(prompt_tokens), output_tokens)
+}
+
+/// Strictly extracts `Authorization: Bearer <token>` OR `x-api-key: <token>` on `/v1/*`,
+/// ignoring all cookies.
 pub(super) fn extract_bearer_token(headers: &HeaderMap) -> Result<&str, OpenAiError> {
-    let raw = headers
+    if let Some(raw_auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            OpenAiError::invalid_api_key("Missing Authorization: Bearer <api_key> header")
-        })?;
+    {
+        let Some((scheme, rest)) = raw_auth.split_once(char::is_whitespace) else {
+            return Err(OpenAiError::invalid_api_key(
+                "Malformed Authorization header; expected Bearer <api_key>",
+            ));
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(OpenAiError::invalid_api_key(
+                "Unsupported Authorization scheme; expected Bearer <api_key>",
+            ));
+        }
 
-    let Some((scheme, rest)) = raw.split_once(char::is_whitespace) else {
-        return Err(OpenAiError::invalid_api_key(
-            "Malformed Authorization header; expected Bearer <api_key>",
-        ));
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return Err(OpenAiError::invalid_api_key(
-            "Unsupported Authorization scheme; expected Bearer <api_key>",
-        ));
+        let token = rest.trim();
+        if token.is_empty() {
+            return Err(OpenAiError::invalid_api_key("Bearer API key is empty"));
+        }
+        return Ok(token);
     }
 
-    let token = rest.trim();
-    if token.is_empty() {
-        return Err(OpenAiError::invalid_api_key("Bearer API key is empty"));
+    if let Some(raw_x_key) = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_x_key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(OpenAiError::invalid_api_key("Malformed x-api-key header"));
+        }
+        return Ok(raw_x_key);
     }
-    Ok(token)
+
+    Err(OpenAiError::invalid_api_key(
+        "Missing Authorization: Bearer <api_key> or x-api-key header",
+    ))
+}
+
+pub(super) fn extract_anthropic_forward_headers(headers: &HeaderMap) -> (String, Option<String>) {
+    let version = headers
+        .get("anthropic-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_graphic() || b == b'-' || b == b'.')
+        })
+        .unwrap_or("2023-06-01")
+        .to_string();
+
+    let mut betas = Vec::new();
+    for val in headers.get_all("anthropic-beta") {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 512
+                && trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                betas.push(trimmed);
+            }
+        }
+    }
+    let beta = (!betas.is_empty()).then(|| betas.join(","));
+    (version, beta)
 }
 
 pub(super) fn measure_json_payload_text_bytes(val: &Value) -> usize {
@@ -689,6 +983,379 @@ pub(super) fn extract_non_stream_usage_and_deltas(body: &[u8]) -> ParsedNonStrea
     }
 }
 
+pub(super) fn parse_responses_request(bytes: &[u8]) -> Result<ParsedResponsesRequest, OpenAiError> {
+    if bytes.is_empty() {
+        return Err(OpenAiError::bad_request("Request body must not be empty"));
+    }
+    if bytes.len() > MAX_CHAT_REQUEST_BYTES {
+        return Err(OpenAiError::bad_request(
+            "Request body exceeds maximum allowed size (8 MiB)",
+        ));
+    }
+
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|err| OpenAiError::bad_request(format!("Malformed JSON request body: {err}")))?;
+    let Value::Object(raw_body) = root else {
+        return Err(OpenAiError::bad_request(
+            "Request body must be a JSON object",
+        ));
+    };
+
+    let logical_model = raw_body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty()
+                && m.chars().count() <= MAX_MODEL_NAME_CHARS
+                && !m.chars().any(char::is_control)
+        })
+        .ok_or_else(|| {
+            OpenAiError::bad_request("Field 'model' is required and must be a valid string")
+        })?
+        .to_string();
+
+    let is_stream = match raw_body.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(OpenAiError::bad_request("Field 'stream' must be a boolean"));
+        }
+    };
+
+    let Some(input_val) = raw_body.get("input") else {
+        return Err(OpenAiError::bad_request("Field 'input' is required"));
+    };
+    let input_valid = match input_val {
+        Value::String(s) => !s.is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(obj) => !obj.is_empty(),
+        _ => false,
+    };
+    if !input_valid {
+        return Err(OpenAiError::bad_request(
+            "Field 'input' must be a non-empty string or item array",
+        ));
+    }
+
+    let mut prompt_bytes = measure_json_payload_text_bytes(input_val);
+    if let Some(instr) = raw_body.get("instructions") {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(instr));
+    }
+    prompt_bytes = prompt_bytes.max(1);
+    let preflight_input_bytes = prompt_bytes
+        .max(measure_json_map_text_bytes(&raw_body))
+        .max(bytes.len() / 2);
+
+    Ok(ParsedResponsesRequest {
+        logical_model,
+        is_stream,
+        prompt_bytes,
+        preflight_input_bytes,
+        raw_body,
+    })
+}
+
+/// Rewrites `"model"` for `/v1/responses` WITHOUT ever injecting `stream_options`!
+pub(super) fn build_responses_upstream_payload(
+    raw_body: &Map<String, Value>,
+    upstream_model: &str,
+    is_stream: bool,
+) -> Result<Vec<u8>, OpenAiError> {
+    let mut outbound = raw_body.clone();
+    outbound.insert(
+        "model".to_string(),
+        Value::String(upstream_model.to_string()),
+    );
+    if is_stream {
+        outbound.insert("stream".to_string(), Value::Bool(true));
+    }
+    serde_json::to_vec(&Value::Object(outbound))
+        .map_err(|_| OpenAiError::internal("Failed to serialize upstream responses payload"))
+}
+
+pub(super) fn extract_responses_non_stream_usage_and_deltas(
+    body: &[u8],
+) -> ParsedNonStreamCompletion {
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return ParsedNonStreamCompletion::default();
+    };
+
+    let exact_usage = root.get("usage").and_then(parse_responses_usage_value);
+    let mut completion_bytes = 0_usize;
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+
+    if let Some(outputs) = root.get("output").and_then(Value::as_array) {
+        for item in outputs {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if let Some(t) = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        completion_bytes = completion_bytes.saturating_add(t.len());
+                        content_acc.push_str(t);
+                    }
+                }
+            }
+            if let Some(summaries) = item.get("summary").and_then(Value::as_array) {
+                for s_item in summaries {
+                    if let Some(t) = s_item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        completion_bytes = completion_bytes.saturating_add(t.len());
+                        reasoning_acc.push_str(t);
+                    }
+                }
+            }
+            if let Some(args) = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                completion_bytes = completion_bytes.saturating_add(args.len());
+            }
+        }
+    }
+
+    ParsedNonStreamCompletion {
+        exact_usage,
+        completion_bytes,
+        content: (!content_acc.is_empty()).then_some(content_acc),
+        reasoning: (!reasoning_acc.is_empty()).then_some(reasoning_acc),
+    }
+}
+
+pub(super) fn parse_anthropic_messages_request(
+    bytes: &[u8],
+) -> Result<ParsedAnthropicMessagesRequest, AnthropicError> {
+    if bytes.is_empty() {
+        return Err(AnthropicError::bad_request(
+            "Request body must not be empty",
+        ));
+    }
+    if bytes.len() > MAX_CHAT_REQUEST_BYTES {
+        return Err(AnthropicError::request_too_large(
+            "Request body exceeds maximum allowed size (8 MiB)",
+        ));
+    }
+
+    let root: Value = serde_json::from_slice(bytes).map_err(|err| {
+        AnthropicError::bad_request(format!("Malformed JSON request body: {err}"))
+    })?;
+    let Value::Object(raw_body) = root else {
+        return Err(AnthropicError::bad_request(
+            "Request body must be a JSON object",
+        ));
+    };
+
+    let logical_model = raw_body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty()
+                && m.chars().count() <= MAX_MODEL_NAME_CHARS
+                && !m.chars().any(char::is_control)
+        })
+        .ok_or_else(|| {
+            AnthropicError::bad_request("Field 'model' is required and must be a valid string")
+        })?
+        .to_string();
+
+    let messages = raw_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| AnthropicError::bad_request("Field 'messages' must be a non-empty array"))?;
+
+    let max_tokens_valid = raw_body
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n >= 1);
+    if !max_tokens_valid {
+        return Err(AnthropicError::bad_request(
+            "Field 'max_tokens' is required and must be a positive integer",
+        ));
+    }
+
+    let is_stream = match raw_body.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(AnthropicError::bad_request(
+                "Field 'stream' must be a boolean",
+            ));
+        }
+    };
+
+    let mut prompt_bytes = 0_usize;
+    for msg in messages {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(msg));
+    }
+    if let Some(sys) = raw_body.get("system") {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(sys));
+    }
+    prompt_bytes = prompt_bytes.max(1);
+    let preflight_input_bytes = prompt_bytes
+        .max(measure_json_map_text_bytes(&raw_body))
+        .max(bytes.len() / 2);
+
+    Ok(ParsedAnthropicMessagesRequest {
+        logical_model,
+        is_stream,
+        prompt_bytes,
+        preflight_input_bytes,
+        raw_body,
+    })
+}
+
+pub(super) fn parse_anthropic_count_tokens_request(
+    bytes: &[u8],
+) -> Result<ParsedAnthropicCountTokensRequest, AnthropicError> {
+    if bytes.is_empty() {
+        return Err(AnthropicError::bad_request(
+            "Request body must not be empty",
+        ));
+    }
+    if bytes.len() > MAX_CHAT_REQUEST_BYTES {
+        return Err(AnthropicError::request_too_large(
+            "Request body exceeds maximum allowed size (8 MiB)",
+        ));
+    }
+
+    let root: Value = serde_json::from_slice(bytes).map_err(|err| {
+        AnthropicError::bad_request(format!("Malformed JSON request body: {err}"))
+    })?;
+    let Value::Object(raw_body) = root else {
+        return Err(AnthropicError::bad_request(
+            "Request body must be a JSON object",
+        ));
+    };
+
+    let logical_model = raw_body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty()
+                && m.chars().count() <= MAX_MODEL_NAME_CHARS
+                && !m.chars().any(char::is_control)
+        })
+        .ok_or_else(|| {
+            AnthropicError::bad_request("Field 'model' is required and must be a valid string")
+        })?
+        .to_string();
+
+    let messages = raw_body
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| AnthropicError::bad_request("Field 'messages' must be a non-empty array"))?;
+
+    let mut prompt_bytes = 0_usize;
+    for msg in messages {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(msg));
+    }
+    if let Some(sys) = raw_body.get("system") {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(sys));
+    }
+    if let Some(tools) = raw_body.get("tools") {
+        prompt_bytes = prompt_bytes.saturating_add(measure_json_payload_text_bytes(tools));
+    }
+    prompt_bytes = prompt_bytes.max(1);
+
+    Ok(ParsedAnthropicCountTokensRequest {
+        logical_model,
+        prompt_bytes,
+        raw_body,
+    })
+}
+
+pub(super) fn build_anthropic_upstream_payload(
+    raw_body: &Map<String, Value>,
+    upstream_model: &str,
+    is_stream: Option<bool>,
+) -> Result<Vec<u8>, OpenAiError> {
+    let mut outbound = raw_body.clone();
+    outbound.insert(
+        "model".to_string(),
+        Value::String(upstream_model.to_string()),
+    );
+    if let Some(stream_flag) = is_stream {
+        outbound.insert("stream".to_string(), Value::Bool(stream_flag));
+    }
+    serde_json::to_vec(&Value::Object(outbound))
+        .map_err(|_| OpenAiError::internal("Failed to serialize upstream Anthropic payload"))
+}
+
+pub(super) fn extract_anthropic_non_stream_usage_and_deltas(
+    body: &[u8],
+) -> ParsedNonStreamCompletion {
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return ParsedNonStreamCompletion::default();
+    };
+
+    let exact_usage = root.get("usage").map(|u_val| {
+        let (prompt_tokens, cached_tokens, completion_tokens) = parse_anthropic_usage_fields(u_val);
+        ExactTokenUsage {
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+        }
+    });
+
+    let mut completion_bytes = 0_usize;
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+
+    if let Some(blocks) = root.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            let b_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+            match b_type {
+                "text" => {
+                    if let Some(t) = block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        completion_bytes = completion_bytes.saturating_add(t.len());
+                        content_acc.push_str(t);
+                    }
+                }
+                "thinking" => {
+                    if let Some(th) = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        completion_bytes = completion_bytes.saturating_add(th.len());
+                        reasoning_acc.push_str(th);
+                    }
+                }
+                "tool_use" => {
+                    if let Some(inp) = block.get("input") {
+                        completion_bytes =
+                            completion_bytes.saturating_add(measure_json_payload_text_bytes(inp));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    ParsedNonStreamCompletion {
+        exact_usage,
+        completion_bytes,
+        content: (!content_acc.is_empty()).then_some(content_acc),
+        reasoning: (!reasoning_acc.is_empty()).then_some(reasoning_acc),
+    }
+}
+
 /// Pure throughput display metric (`tokens/s` rounded to 1 decimal place; NEVER used for billing).
 pub(super) fn compute_tps(completion_tokens: u64, duration_ms: i64) -> f64 {
     if completion_tokens == 0 {
@@ -943,5 +1610,56 @@ mod tests {
                     + "delta_tool_description_payload".len(),
             "expected deep string bytes counted, got {bytes_counted}"
         );
+    }
+
+    #[test]
+    fn extract_bearer_token_supports_x_api_key_and_still_ignores_cookies() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::COOKIE, "pilot_session=sec".parse().unwrap());
+        assert!(extract_bearer_token(&hdrs).is_err());
+
+        hdrs.insert("x-api-key", "sk-pilot-claude-code-key".parse().unwrap());
+        assert_eq!(
+            extract_bearer_token(&hdrs).unwrap(),
+            "sk-pilot-claude-code-key"
+        );
+    }
+
+    #[test]
+    fn responses_and_anthropic_sse_accumulators_extract_exact_and_partial_cached_usage() {
+        let mut resp_acc = SseUsageAccumulator::with_protocol(SseProtocol::OpenAiResponses);
+        let resp_sse = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Think\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Act\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens\":40}}}\n\n"
+        );
+        let deltas = resp_acc.feed_bytes(resp_sse.as_bytes());
+        resp_acc.finish();
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(resp_acc.emitted_completion_bytes(), "ThinkAct".len());
+        assert_eq!(
+            resp_acc.exact_usage(),
+            Some(ExactTokenUsage {
+                prompt_tokens: 500,
+                cached_tokens: 300,
+                completion_tokens: 40,
+            })
+        );
+
+        let mut ant_partial = SseUsageAccumulator::with_protocol(SseProtocol::AnthropicMessages);
+        let ant_start_only = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":200,\"cache_read_input_tokens\":700}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n"
+        );
+        ant_partial.feed_bytes(ant_start_only.as_bytes());
+        ant_partial.finish();
+        assert_eq!(ant_partial.exact_usage(), None);
+        assert_eq!(ant_partial.partial_prompt_usage(), Some((1000, 700)));
+        assert_eq!(ant_partial.emitted_completion_bytes(), "Partial".len());
     }
 }

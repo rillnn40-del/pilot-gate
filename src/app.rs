@@ -24,7 +24,7 @@ use crate::shared::config::AppConfig;
 use crate::shared::db::DbPools;
 use crate::shared::embedded_spa::{EmbeddedSpa, SpaError};
 use crate::shared::error::{
-    OpenAiError, extract_request_id, generate_request_id, now_ms, scope_request_id,
+    AnthropicError, OpenAiError, extract_request_id, generate_request_id, now_ms, scope_request_id,
 };
 
 #[derive(Debug, Default)]
@@ -234,11 +234,15 @@ async fn healthz_handler(State(state): State<AppState>) -> Response {
 }
 
 async fn v1_not_found_handler(OriginalUri(uri): OriginalUri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/v1/messages") || path.starts_with("/messages") {
+        return AnthropicError::not_found(format!("Unknown endpoint '{path}'")).into_response();
+    }
     OpenAiError::new(
         StatusCode::NOT_FOUND,
         "invalid_request_error",
         "not_found",
-        format!("Unknown endpoint '{}'", uri.path()),
+        format!("Unknown endpoint '{path}'"),
     )
     .into_response()
 }
@@ -294,6 +298,9 @@ fn data_plane_v1_router() -> Router<AppState> {
             header::CONTENT_TYPE,
             header::ACCEPT,
             HeaderName::from_static("x-requested-with"),
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("anthropic-version"),
+            HeaderName::from_static("anthropic-beta"),
         ])
         .expose_headers([
             HeaderName::from_static("x-request-id"),

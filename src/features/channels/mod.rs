@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use domain::ChannelProtocol;
+pub(crate) use domain::build_anthropic_endpoint_url;
 pub use http::router;
 pub use repo::{AvailableModelDto, ChannelDto, ChannelKeyDto, ModelPricingDto};
 
@@ -78,6 +79,7 @@ pub(crate) async fn select_candidates_for_model(
     master_key: &[u8; 32],
     router_state: &ChannelRouterState,
     logical_model: &str,
+    required_protocol: ChannelProtocol,
     now_ms: i64,
     max_attempts: usize,
 ) -> Result<Vec<UpstreamCandidate>, ApiError> {
@@ -86,6 +88,7 @@ pub(crate) async fn select_candidates_for_model(
         master_key,
         router_state,
         logical_model,
+        required_protocol,
         now_ms,
         max_attempts,
     )
@@ -293,6 +296,7 @@ mod tests {
             &cfg.master_key,
             &router_state,
             "gpt-4o-mini",
+            ChannelProtocol::Openai,
             now,
             3,
         )
@@ -323,6 +327,7 @@ mod tests {
             &cfg.master_key,
             &router_state,
             "gpt-4o-mini",
+            ChannelProtocol::Openai,
             now + 5_000,
             3,
         )
@@ -348,6 +353,7 @@ mod tests {
             &cfg.master_key,
             &router_state,
             "gpt-4o-mini",
+            ChannelProtocol::Openai,
             now + 6_000,
             3,
         )

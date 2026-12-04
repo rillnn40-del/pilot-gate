@@ -387,6 +387,122 @@ impl IntoResponse for OpenAiError {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnthropicErrorDetail {
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnthropicErrorEnvelope {
+    #[serde(rename = "type")]
+    pub envelope_type: String,
+    pub error: AnthropicErrorDetail,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnthropicError {
+    pub status: StatusCode,
+    pub error_type: Cow<'static, str>,
+    pub message: String,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl AnthropicError {
+    pub fn new(
+        status: StatusCode,
+        error_type: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            error_type: error_type.into(),
+            message: message.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn invalid_api_key(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "authentication_error", message)
+    }
+
+    pub fn permission_error(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found_error", message)
+    }
+
+    pub fn request_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", message)
+    }
+
+    pub fn rate_limited(message: impl Into<String>, retry_after_secs: Option<u64>) -> Self {
+        let mut err = Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", message);
+        err.retry_after_secs = retry_after_secs.map(|s| s.max(1));
+        err
+    }
+
+    pub fn api_error(status: StatusCode, message: impl Into<String>) -> Self {
+        Self::new(status, "api_error", message)
+    }
+
+    pub fn from_openai_error(err: OpenAiError) -> Self {
+        let mapped_type = match err.status {
+            StatusCode::UNAUTHORIZED => "authentication_error",
+            StatusCode::FORBIDDEN => "permission_error",
+            StatusCode::NOT_FOUND => "not_found_error",
+            StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+            s if s.is_client_error() => "invalid_request_error",
+            _ => "api_error",
+        };
+        let mut out = Self::new(err.status, mapped_type, err.message);
+        out.retry_after_secs = err.retry_after_secs;
+        out
+    }
+}
+
+impl IntoResponse for AnthropicError {
+    fn into_response(self) -> Response {
+        let envelope = AnthropicErrorEnvelope {
+            envelope_type: "error".to_string(),
+            error: AnthropicErrorDetail {
+                error_type: self.error_type.into_owned(),
+                message: self.message,
+            },
+        };
+
+        let mut resp = Json(envelope).into_response();
+        *resp.status_mut() = self.status;
+        let headers = resp.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex, nofollow"),
+        );
+        if let Some(secs) = self.retry_after_secs {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        resp
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -510,5 +626,18 @@ mod tests {
         assert_eq!(current_request_id(), None);
         let resp = ApiError::not_found("standalone unit call").into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_envelope_maps_status_and_retry_after() {
+        let rl = AnthropicError::from_openai_error(OpenAiError::rate_limited("RPM exceeded", 9))
+            .into_response();
+        assert_eq!(rl.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rl.headers().get("retry-after").unwrap(), "9");
+        let bytes = rl.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["error"]["type"], "rate_limit_error");
+        assert_eq!(json["error"]["message"], "RPM exceeded");
     }
 }

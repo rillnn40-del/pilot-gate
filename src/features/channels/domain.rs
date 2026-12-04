@@ -37,7 +37,7 @@ impl ChannelProtocol {
     }
 }
 
-pub(super) fn build_anthropic_endpoint_url(base_url: &str, subpath_after_v1: &str) -> String {
+pub(crate) fn build_anthropic_endpoint_url(base_url: &str, subpath_after_v1: &str) -> String {
     let base = base_url.trim_end_matches('/');
     let sub = subpath_after_v1.trim_start_matches('/');
     if base.ends_with("/v1") {

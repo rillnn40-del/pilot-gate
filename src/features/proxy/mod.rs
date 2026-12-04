@@ -1,4 +1,5 @@
-//! OpenAI-compatible data plane (`/v1/models`, `/v1/chat/completions`), pre-TTFT failover,
+//! Multi-protocol LLM data plane (`/v1/models`, `/v1/chat/completions`, `/v1/responses`,
+//! `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`), pre-TTFT failover,
 //! and `--dev` in-process `mock://` upstream simulator.
 //!
 //! Table ownership: `proxy` owns ZERO SQLite tables; all reads and `BEGIN IMMEDIATE` settlement
@@ -30,8 +31,26 @@ pub fn router() -> Router<AppState> {
             )),
         )
         .route(
+            "/responses",
+            post(http::responses_handler).layer(axum::extract::DefaultBodyLimit::max(
+                domain::MAX_CHAT_REQUEST_BYTES + 1,
+            )),
+        )
+        .route(
             "/embeddings",
             post(http::embeddings_handler).layer(axum::extract::DefaultBodyLimit::max(
+                domain::MAX_CHAT_REQUEST_BYTES + 1,
+            )),
+        )
+        .route(
+            "/messages",
+            post(http::anthropic_messages_handler).layer(axum::extract::DefaultBodyLimit::max(
+                domain::MAX_CHAT_REQUEST_BYTES + 1,
+            )),
+        )
+        .route(
+            "/messages/count_tokens",
+            post(http::anthropic_count_tokens_handler).layer(axum::extract::DefaultBodyLimit::max(
                 domain::MAX_CHAT_REQUEST_BYTES + 1,
             )),
         )

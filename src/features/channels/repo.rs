@@ -892,6 +892,7 @@ pub(crate) async fn select_candidates_for_model(
     master_key: &[u8; 32],
     router_state: &ChannelRouterState,
     logical_model: &str,
+    required_protocol: ChannelProtocol,
     now_ms: i64,
     max_attempts: usize,
 ) -> Result<Vec<UpstreamCandidate>, ApiError> {
@@ -904,8 +905,10 @@ pub(crate) async fn select_candidates_for_model(
         "SELECT id, name, base_url, upstream_protocol, use_outbound_proxy, priority, weight, inject_include_usage, model_map_json, timeout_ms
          FROM channels
          WHERE enabled = 1
+           AND upstream_protocol = ?
          ORDER BY priority ASC, created_at_ms ASC, id ASC",
     )
+    .bind(required_protocol.as_str())
     .fetch_all(reader)
     .await?;
 

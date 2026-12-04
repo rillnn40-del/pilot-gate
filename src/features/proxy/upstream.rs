@@ -12,8 +12,9 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
 use super::domain::{
-    MAX_NON_STREAM_RESPONSE_BYTES, SseUsageAccumulator, build_embeddings_upstream_payload,
-    build_upstream_payload, redact_upstream_error_with_secret,
+    MAX_NON_STREAM_RESPONSE_BYTES, SseProtocol, SseUsageAccumulator,
+    build_anthropic_upstream_payload, build_embeddings_upstream_payload,
+    build_responses_upstream_payload, build_upstream_payload, redact_upstream_error_with_secret,
 };
 use super::mock_upstream::{
     BoxByteStream, MockEndpoint, UpstreamAttemptError, UpstreamAttemptSuccess, UpstreamFailureKind,
@@ -28,10 +29,30 @@ use crate::shared::ssrf;
 
 const MAX_UPSTREAM_ERROR_PREVIEW_BYTES: usize = 2_048;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpstreamEndpoint {
-    ChatCompletions { is_stream: bool },
+    ChatCompletions {
+        is_stream: bool,
+    },
+    Responses {
+        is_stream: bool,
+    },
     Embeddings,
+    AnthropicMessages {
+        is_stream: bool,
+        anthropic_version: String,
+        anthropic_beta: Option<String>,
+    },
+}
+
+impl UpstreamEndpoint {
+    pub(super) fn sse_protocol(&self) -> SseProtocol {
+        match self {
+            Self::ChatCompletions { .. } | Self::Embeddings => SseProtocol::OpenAiChat,
+            Self::Responses { .. } => SseProtocol::OpenAiResponses,
+            Self::AnthropicMessages { .. } => SseProtocol::AnthropicMessages,
+        }
+    }
 }
 
 pub(super) struct DispatchedUpstream {
@@ -165,7 +186,7 @@ async fn execute_single_candidate(
     state: &AppState,
     candidate: &UpstreamCandidate,
     outbound_body: Vec<u8>,
-    endpoint: UpstreamEndpoint,
+    endpoint: &UpstreamEndpoint,
 ) -> Result<UpstreamAttemptSuccess, UpstreamAttemptError> {
     // 1. Synchronously validate URL scheme, credentials, blacklists, and IP literals (zero DNS I/O);
     //    domain DNS resolution and DNS-rebinding defense run once per TCP socket inside `SsrfSafeDnsResolver`.
@@ -182,32 +203,74 @@ async fn execute_single_candidate(
     })?;
 
     if normalized_url.starts_with("mock://") {
-        let mock_ep = match endpoint {
+        let mock_ep = match *endpoint {
             UpstreamEndpoint::ChatCompletions { is_stream } => {
                 MockEndpoint::ChatCompletions { is_stream }
             }
+            UpstreamEndpoint::Responses { is_stream } => MockEndpoint::Responses { is_stream },
             UpstreamEndpoint::Embeddings => MockEndpoint::Embeddings,
+            UpstreamEndpoint::AnthropicMessages { is_stream, .. } => {
+                MockEndpoint::AnthropicMessages { is_stream }
+            }
         };
         return execute_mock_candidate(state.config.dev, candidate, &outbound_body, mock_ep).await;
     }
 
-    let (subpath, is_stream) = match endpoint {
-        UpstreamEndpoint::ChatCompletions { is_stream } => ("chat/completions", is_stream),
-        UpstreamEndpoint::Embeddings => ("embeddings", false),
-    };
-    let endpoint_url = format!("{}/{subpath}", normalized_url.trim_end_matches('/'));
     let timeout_dur = Duration::from_millis(
         u64::try_from(candidate.timeout_ms.clamp(1_000, 300_000)).unwrap_or(30_000),
     );
     let started = Instant::now();
+    let client = state.outbound_http_client(candidate.use_outbound_proxy);
 
-    let send_fut = state
-        .outbound_http_client(candidate.use_outbound_proxy)
-        .post(&endpoint_url)
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", candidate.api_key.expose_secret()),
-        )
+    let (req_builder, is_stream) = match endpoint {
+        UpstreamEndpoint::ChatCompletions { is_stream } => {
+            let endpoint_url = format!("{}/chat/completions", normalized_url.trim_end_matches('/'));
+            (
+                client.post(&endpoint_url).header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", candidate.api_key.expose_secret()),
+                ),
+                *is_stream,
+            )
+        }
+        UpstreamEndpoint::Responses { is_stream } => {
+            let endpoint_url = format!("{}/responses", normalized_url.trim_end_matches('/'));
+            (
+                client.post(&endpoint_url).header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", candidate.api_key.expose_secret()),
+                ),
+                *is_stream,
+            )
+        }
+        UpstreamEndpoint::Embeddings => {
+            let endpoint_url = format!("{}/embeddings", normalized_url.trim_end_matches('/'));
+            (
+                client.post(&endpoint_url).header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", candidate.api_key.expose_secret()),
+                ),
+                false,
+            )
+        }
+        UpstreamEndpoint::AnthropicMessages {
+            is_stream,
+            anthropic_version,
+            anthropic_beta,
+        } => {
+            let endpoint_url = channels::build_anthropic_endpoint_url(&normalized_url, "messages");
+            let mut builder = client
+                .post(&endpoint_url)
+                .header("x-api-key", candidate.api_key.expose_secret())
+                .header("anthropic-version", anthropic_version);
+            if let Some(beta) = anthropic_beta {
+                builder = builder.header("anthropic-beta", beta);
+            }
+            (builder, *is_stream)
+        }
+    };
+
+    let send_fut = req_builder
         .header(header::CONTENT_TYPE, "application/json")
         .header(
             header::ACCEPT,
@@ -376,15 +439,25 @@ pub(super) async fn dispatch_with_failover(
 
     for (idx, candidate) in candidates.iter().enumerate() {
         let failover_so_far = i64::try_from(idx).unwrap_or(0);
-        let outbound_body = match endpoint {
+        let outbound_body = match &endpoint {
             UpstreamEndpoint::ChatCompletions { is_stream } => build_upstream_payload(
                 raw_body,
                 &candidate.upstream_model,
-                is_stream,
+                *is_stream,
                 candidate.inject_include_usage,
             ),
+            UpstreamEndpoint::Responses { is_stream } => {
+                build_responses_upstream_payload(raw_body, &candidate.upstream_model, *is_stream)
+            }
             UpstreamEndpoint::Embeddings => {
                 build_embeddings_upstream_payload(raw_body, &candidate.upstream_model)
+            }
+            UpstreamEndpoint::AnthropicMessages { is_stream, .. } => {
+                build_anthropic_upstream_payload(
+                    raw_body,
+                    &candidate.upstream_model,
+                    Some(*is_stream),
+                )
             }
         };
         let outbound_body = match outbound_body {
@@ -392,7 +465,7 @@ pub(super) async fn dispatch_with_failover(
             Err(err) => return Err((err, failover_so_far)),
         };
 
-        match execute_single_candidate(state, candidate, outbound_body, endpoint).await {
+        match execute_single_candidate(state, candidate, outbound_body, &endpoint).await {
             Ok(success) => {
                 return Ok(DispatchedUpstream {
                     winner: candidate.clone(),
@@ -492,6 +565,7 @@ impl SettlingByteStream {
         state: AppState,
         ctx: StreamSettlementContext,
         inflight_permit: InFlightPermit,
+        sse_protocol: SseProtocol,
         first_chunk: Bytes,
         rest: BoxByteStream,
     ) -> Self {
@@ -503,7 +577,7 @@ impl SettlingByteStream {
             first_chunk: (!first_chunk.is_empty()).then_some(first_chunk),
             upstream: Some(rest),
             force_close: Some(force_close),
-            accumulator: SseUsageAccumulator::new(),
+            accumulator: SseUsageAccumulator::with_protocol(sse_protocol),
             settlement_handle: None,
             settled: false,
         }
@@ -536,6 +610,7 @@ impl SettlingByteStream {
             prompt_bytes: ctx.prompt_bytes,
             emitted_completion_bytes: self.accumulator.emitted_completion_bytes(),
             exact_usage: self.accumulator.exact_usage(),
+            partial_prompt_usage: self.accumulator.partial_prompt_usage(),
             ttft_ms: ctx.ttft_ms,
             duration_ms: elapsed_ms(ctx.request_started),
             failover_attempts: ctx.failover_attempts,

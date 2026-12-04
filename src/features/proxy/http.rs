@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
@@ -19,9 +19,14 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 
 use super::domain::{
-    MAX_CHAT_REQUEST_BYTES, SseFrameDelta, SseUsageAccumulator, compute_tps, extract_bearer_token,
-    extract_embeddings_usage, extract_non_stream_usage_and_deltas, extract_prompt_text_bytes,
-    measure_json_map_text_bytes, parse_chat_completions_request, parse_embeddings_request,
+    MAX_CHAT_REQUEST_BYTES, MAX_NON_STREAM_RESPONSE_BYTES, ParsedNonStreamCompletion,
+    SseFrameDelta, SseProtocol, SseUsageAccumulator, build_anthropic_upstream_payload, compute_tps,
+    extract_anthropic_forward_headers, extract_anthropic_non_stream_usage_and_deltas,
+    extract_bearer_token, extract_embeddings_usage, extract_non_stream_usage_and_deltas,
+    extract_prompt_text_bytes, extract_responses_non_stream_usage_and_deltas,
+    measure_json_map_text_bytes, parse_anthropic_count_tokens_request,
+    parse_anthropic_messages_request, parse_chat_completions_request, parse_embeddings_request,
+    parse_responses_request, redact_upstream_error_with_secret,
 };
 use super::mock_upstream::{BoxByteStream, UpstreamAttemptSuccess, UpstreamStreamError};
 use super::settlement::{
@@ -33,15 +38,16 @@ use super::upstream::{
 };
 use crate::app::AppState;
 use crate::features::auth::{self, UserStatus};
-use crate::features::channels::{self, ModelPricingDto, UpstreamCandidate};
+use crate::features::channels::{self, ChannelProtocol, ModelPricingDto, UpstreamCandidate};
 use crate::features::keys::{
     self, AuthenticatedVirtualKey, InFlightPermit, InFlightRejection, check_two_tier_quota,
     is_model_allowed,
 };
 use crate::shared::error::{
-    ApiError, OpenAiError, extract_request_id, generate_request_id, now_ms,
+    AnthropicError, ApiError, OpenAiError, extract_request_id, generate_request_id, now_ms,
 };
 use crate::shared::money::{ceil_token_cost_nano_usd, estimate_tokens_from_bytes};
+use crate::shared::ssrf;
 
 const MAX_CANDIDATE_ATTEMPTS: usize = 3;
 
@@ -179,6 +185,10 @@ impl ProxyAdmissionError {
             )),
             Self::Internal(msg) => OpenAiError::internal(msg),
         }
+    }
+
+    fn into_anthropic_error(self) -> AnthropicError {
+        AnthropicError::from_openai_error(self.into_openai_error())
     }
 
     fn into_playground_stream(self, meta: PlaygroundStreamEvent) -> PlaygroundEventStream {
@@ -332,13 +342,13 @@ async fn authenticate_data_plane_subkey(
     Ok((vkey, balance_nano_usd))
 }
 
-async fn admit_model_and_select_candidates(
+async fn admit_model_quota_and_rate(
     state: &AppState,
     vkey: &AuthenticatedVirtualKey,
     balance_nano_usd: i64,
     logical_model: &str,
     preflight_input_bytes: usize,
-) -> Result<AdmittedRoute, ProxyAdmissionError> {
+) -> Result<(ModelPricingDto, InFlightPermit), ProxyAdmissionError> {
     if !is_model_allowed(&vkey.allowed_models, logical_model) {
         return Err(ProxyAdmissionError::ModelNotAllowed(
             logical_model.to_string(),
@@ -400,11 +410,32 @@ async fn admit_model_and_select_candidates(
         });
     }
 
+    Ok((pricing, inflight_permit))
+}
+
+async fn admit_model_and_select_candidates(
+    state: &AppState,
+    vkey: &AuthenticatedVirtualKey,
+    balance_nano_usd: i64,
+    logical_model: &str,
+    required_protocol: ChannelProtocol,
+    preflight_input_bytes: usize,
+) -> Result<AdmittedRoute, ProxyAdmissionError> {
+    let (pricing, inflight_permit) = admit_model_quota_and_rate(
+        state,
+        vkey,
+        balance_nano_usd,
+        logical_model,
+        preflight_input_bytes,
+    )
+    .await?;
+
     let candidates = channels::select_candidates_for_model(
         &state.db.reader,
         &state.config.master_key,
         &state.router_state,
         logical_model,
+        required_protocol,
         now_ms(),
         MAX_CANDIDATE_ATTEMPTS,
     )
@@ -425,6 +456,80 @@ async fn admit_model_and_select_candidates(
         inflight_permit,
         candidates,
     })
+}
+
+async fn admit_playground_route(
+    state: &AppState,
+    vkey: &AuthenticatedVirtualKey,
+    balance_nano_usd: i64,
+    logical_model: &str,
+    preflight_input_bytes: usize,
+) -> Result<(AdmittedRoute, ChannelProtocol), ProxyAdmissionError> {
+    let (pricing, inflight_permit) = admit_model_quota_and_rate(
+        state,
+        vkey,
+        balance_nano_usd,
+        logical_model,
+        preflight_input_bytes,
+    )
+    .await?;
+
+    let now = now_ms();
+    let oa_candidates = channels::select_candidates_for_model(
+        &state.db.reader,
+        &state.config.master_key,
+        &state.router_state,
+        logical_model,
+        ChannelProtocol::Openai,
+        now,
+        MAX_CANDIDATE_ATTEMPTS,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err.message, "playground openai candidate selection failed");
+        ProxyAdmissionError::Internal("Failed to select upstream route".to_string())
+    })?;
+
+    if !oa_candidates.is_empty() {
+        return Ok((
+            AdmittedRoute {
+                pricing,
+                inflight_permit,
+                candidates: oa_candidates,
+            },
+            ChannelProtocol::Openai,
+        ));
+    }
+
+    let ant_candidates = channels::select_candidates_for_model(
+        &state.db.reader,
+        &state.config.master_key,
+        &state.router_state,
+        logical_model,
+        ChannelProtocol::Anthropic,
+        now,
+        MAX_CANDIDATE_ATTEMPTS,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err.message, "playground anthropic candidate selection failed");
+        ProxyAdmissionError::Internal("Failed to select upstream route".to_string())
+    })?;
+
+    if ant_candidates.is_empty() {
+        return Err(ProxyAdmissionError::NoHealthyChannels(
+            logical_model.to_string(),
+        ));
+    }
+
+    Ok((
+        AdmittedRoute {
+            pricing,
+            inflight_permit,
+            candidates: ant_candidates,
+        },
+        ChannelProtocol::Anthropic,
+    ))
 }
 
 fn json_ok_response(body: Bytes) -> Response {
@@ -513,6 +618,177 @@ pub(super) async fn list_models_handler(
     resp
 }
 
+struct CompletionDispatchSpec {
+    request_started: Instant,
+    request_id: String,
+    logical_model: String,
+    is_stream: bool,
+    prompt_bytes: usize,
+    raw_body: Map<String, Value>,
+    endpoint: UpstreamEndpoint,
+    non_stream_parser: fn(&[u8]) -> ParsedNonStreamCompletion,
+    error_as_anthropic: bool,
+}
+
+async fn dispatch_and_settle_completion(
+    state: AppState,
+    vkey: AuthenticatedVirtualKey,
+    route: AdmittedRoute,
+    spec: CompletionDispatchSpec,
+) -> Response {
+    let AdmittedRoute {
+        pricing,
+        inflight_permit,
+        candidates,
+    } = route;
+    let sse_protocol = spec.endpoint.sse_protocol();
+    let last_candidate_meta = candidates
+        .last()
+        .map(|c| (c.channel_id.clone(), c.channel_name.clone()));
+
+    let dispatched =
+        match dispatch_with_failover(&state, &candidates, &spec.raw_body, spec.endpoint).await {
+            Ok(ok) => ok,
+            Err((openai_err, failover_attempts)) => {
+                drop(inflight_permit);
+                let (channel_id, channel_name) = match last_candidate_meta {
+                    Some((cid, cname)) => (Some(cid), Some(cname)),
+                    None => (None, None),
+                };
+                let status_i64 = i64::from(openai_err.status.as_u16());
+                let err_code = if openai_err.status == StatusCode::BAD_GATEWAY {
+                    "UPSTREAM_ERROR".to_string()
+                } else {
+                    openai_err.code.to_string()
+                };
+                let _ = record_failed_proxy_attempt(
+                    &state,
+                    FailedProxyLogInput {
+                        request_id: spec.request_id,
+                        user_id: vkey.user_id,
+                        virtual_key_id: vkey.id,
+                        virtual_key_mask: vkey.key_mask,
+                        channel_id,
+                        channel_name,
+                        logical_model: spec.logical_model,
+                        is_stream: spec.is_stream,
+                        status_code: status_i64,
+                        error_code: err_code,
+                        duration_ms: elapsed_ms(spec.request_started),
+                        failover_attempts,
+                    },
+                )
+                .await;
+                return if spec.error_as_anthropic {
+                    AnthropicError::from_openai_error(openai_err).into_response()
+                } else {
+                    openai_err.into_response()
+                };
+            }
+        };
+
+    match dispatched.success {
+        UpstreamAttemptSuccess::NonStream { body, ttft_ms } => {
+            let parsed_ns = (spec.non_stream_parser)(&body);
+            let settle_res = settle_completed_request(
+                &state,
+                SettlementInput {
+                    request_id: spec.request_id,
+                    user_id: vkey.user_id,
+                    virtual_key_id: vkey.id,
+                    virtual_key_mask: vkey.key_mask,
+                    channel_id: dispatched.winner.channel_id,
+                    channel_name: dispatched.winner.channel_name,
+                    channel_key_id: dispatched.winner.channel_key_id,
+                    logical_model: spec.logical_model,
+                    input_nano_per_1m: pricing.input_nano_per_1m,
+                    cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
+                    output_nano_per_1m: pricing.output_nano_per_1m,
+                    is_stream: false,
+                    prompt_bytes: spec.prompt_bytes,
+                    emitted_completion_bytes: parsed_ns.completion_bytes,
+                    exact_usage: parsed_ns.exact_usage,
+                    partial_prompt_usage: None,
+                    ttft_ms,
+                    duration_ms: elapsed_ms(spec.request_started),
+                    failover_attempts: dispatched.failover_attempts,
+                    error_code: None,
+                },
+            )
+            .await;
+            drop(inflight_permit);
+
+            if let Err(err) = settle_res {
+                tracing::error!(error = %err.message, "non-stream settlement failed");
+                return if spec.error_as_anthropic {
+                    AnthropicError::api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to settle request usage",
+                    )
+                    .into_response()
+                } else {
+                    OpenAiError::internal("Failed to settle request usage").into_response()
+                };
+            }
+
+            json_ok_response(body)
+        }
+        UpstreamAttemptSuccess::Stream {
+            first_chunk,
+            rest,
+            ttft_ms,
+        } => {
+            let stream_ctx = StreamSettlementContext {
+                request_id: spec.request_id,
+                user_id: vkey.user_id,
+                virtual_key_id: vkey.id,
+                virtual_key_mask: vkey.key_mask,
+                channel_id: dispatched.winner.channel_id,
+                channel_name: dispatched.winner.channel_name,
+                channel_key_id: dispatched.winner.channel_key_id,
+                logical_model: spec.logical_model,
+                input_nano_per_1m: pricing.input_nano_per_1m,
+                cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
+                output_nano_per_1m: pricing.output_nano_per_1m,
+                prompt_bytes: spec.prompt_bytes,
+                ttft_ms,
+                failover_attempts: dispatched.failover_attempts,
+                request_started: spec.request_started,
+            };
+
+            let settling_stream = SettlingByteStream::new(
+                state,
+                stream_ctx,
+                inflight_permit,
+                sse_protocol,
+                first_chunk,
+                rest,
+            );
+
+            let mut resp = Response::new(Body::from_stream(settling_stream));
+            *resp.status_mut() = StatusCode::OK;
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            );
+            hdrs.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-transform"),
+            );
+            hdrs.insert(
+                header::HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            );
+            hdrs.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+    }
+}
+
 pub(super) async fn chat_completions_handler(
     State(state): State<AppState>,
     extensions: Extensions,
@@ -537,15 +813,12 @@ pub(super) async fn chat_completions_handler(
         Err(err) => return err.into_response(),
     };
 
-    let AdmittedRoute {
-        pricing,
-        inflight_permit,
-        candidates,
-    } = match admit_model_and_select_candidates(
+    let route = match admit_model_and_select_candidates(
         &state,
         &vkey,
         balance_nano_usd,
         &parsed_req.logical_model,
+        ChannelProtocol::Openai,
         parsed_req.preflight_input_bytes,
     )
     .await
@@ -554,140 +827,396 @@ pub(super) async fn chat_completions_handler(
         Err(err) => return err.into_openai_error().into_response(),
     };
 
-    let last_candidate_meta = candidates
-        .last()
-        .map(|c| (c.channel_id.clone(), c.channel_name.clone()));
-
-    // 6. Dispatch with pre-TTFT failover (up to 3 candidates)
-    let dispatched = match dispatch_with_failover(
-        &state,
-        &candidates,
-        &parsed_req.raw_body,
-        UpstreamEndpoint::ChatCompletions {
+    dispatch_and_settle_completion(
+        state,
+        vkey,
+        route,
+        CompletionDispatchSpec {
+            request_started,
+            request_id,
+            logical_model: parsed_req.logical_model,
             is_stream: parsed_req.is_stream,
+            prompt_bytes: parsed_req.prompt_bytes,
+            raw_body: parsed_req.raw_body,
+            endpoint: UpstreamEndpoint::ChatCompletions {
+                is_stream: parsed_req.is_stream,
+            },
+            non_stream_parser: extract_non_stream_usage_and_deltas,
+            error_as_anthropic: false,
         },
     )
     .await
+}
+
+pub(super) async fn responses_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let request_started = Instant::now();
+    let request_id = extract_request_id(&extensions).unwrap_or_else(generate_request_id);
+
+    let (vkey, balance_nano_usd) = match authenticate_data_plane_subkey(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(err) => return err.into_openai_error().into_response(),
+    };
+
+    let body = match extract_bounded_body(body) {
+        Ok(b) => b,
+        Err(err) => return err.into_openai_error().into_response(),
+    };
+
+    let parsed_req = match parse_responses_request(&body) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    let route = match admit_model_and_select_candidates(
+        &state,
+        &vkey,
+        balance_nano_usd,
+        &parsed_req.logical_model,
+        ChannelProtocol::Openai,
+        parsed_req.preflight_input_bytes,
+    )
+    .await
     {
-        Ok(ok) => ok,
-        Err((openai_err, failover_attempts)) => {
-            let (channel_id, channel_name) = match last_candidate_meta {
-                Some((cid, cname)) => (Some(cid), Some(cname)),
-                None => (None, None),
-            };
-            let status_i64 = i64::from(openai_err.status.as_u16());
-            let err_code = if openai_err.status == StatusCode::BAD_GATEWAY {
-                "UPSTREAM_ERROR".to_string()
-            } else {
-                openai_err.code.to_string()
-            };
-            let _ = record_failed_proxy_attempt(
-                &state,
-                FailedProxyLogInput {
-                    request_id,
-                    user_id: vkey.user_id,
-                    virtual_key_id: vkey.id,
-                    virtual_key_mask: vkey.key_mask,
-                    channel_id,
-                    channel_name,
-                    logical_model: parsed_req.logical_model,
-                    is_stream: parsed_req.is_stream,
-                    status_code: status_i64,
-                    error_code: err_code,
-                    duration_ms: elapsed_ms(request_started),
-                    failover_attempts,
-                },
-            )
-            .await;
-            return openai_err.into_response();
+        Ok(route) => route,
+        Err(err) => return err.into_openai_error().into_response(),
+    };
+
+    dispatch_and_settle_completion(
+        state,
+        vkey,
+        route,
+        CompletionDispatchSpec {
+            request_started,
+            request_id,
+            logical_model: parsed_req.logical_model,
+            is_stream: parsed_req.is_stream,
+            prompt_bytes: parsed_req.prompt_bytes,
+            raw_body: parsed_req.raw_body,
+            endpoint: UpstreamEndpoint::Responses {
+                is_stream: parsed_req.is_stream,
+            },
+            non_stream_parser: extract_responses_non_stream_usage_and_deltas,
+            error_as_anthropic: false,
+        },
+    )
+    .await
+}
+
+pub(super) async fn anthropic_messages_handler(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let request_started = Instant::now();
+    let request_id = extract_request_id(&extensions).unwrap_or_else(generate_request_id);
+
+    let (vkey, balance_nano_usd) = match authenticate_data_plane_subkey(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(err) => return err.into_anthropic_error().into_response(),
+    };
+
+    let body = match extract_bounded_body(body) {
+        Ok(b) => b,
+        Err(err) => return err.into_anthropic_error().into_response(),
+    };
+
+    let parsed_req = match parse_anthropic_messages_request(&body) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    let (anthropic_version, anthropic_beta) = extract_anthropic_forward_headers(&headers);
+
+    let route = match admit_model_and_select_candidates(
+        &state,
+        &vkey,
+        balance_nano_usd,
+        &parsed_req.logical_model,
+        ChannelProtocol::Anthropic,
+        parsed_req.preflight_input_bytes,
+    )
+    .await
+    {
+        Ok(route) => route,
+        Err(err) => return err.into_anthropic_error().into_response(),
+    };
+
+    dispatch_and_settle_completion(
+        state,
+        vkey,
+        route,
+        CompletionDispatchSpec {
+            request_started,
+            request_id,
+            logical_model: parsed_req.logical_model,
+            is_stream: parsed_req.is_stream,
+            prompt_bytes: parsed_req.prompt_bytes,
+            raw_body: parsed_req.raw_body,
+            endpoint: UpstreamEndpoint::AnthropicMessages {
+                is_stream: parsed_req.is_stream,
+                anthropic_version,
+                anthropic_beta,
+            },
+            non_stream_parser: extract_anthropic_non_stream_usage_and_deltas,
+            error_as_anthropic: true,
+        },
+    )
+    .await
+}
+
+pub(super) async fn anthropic_count_tokens_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let raw_token = match extract_bearer_token(&headers) {
+        Ok(tok) => tok,
+        Err(err) => return AnthropicError::from_openai_error(err).into_response(),
+    };
+
+    let vkey = match keys::authenticate_bearer_key(&state.db.reader, raw_token, now_ms()).await {
+        Ok(vk) => vk,
+        Err(err) => {
+            return AnthropicError::from_openai_error(err.into_openai_error()).into_response();
         }
     };
 
-    match dispatched.success {
-        UpstreamAttemptSuccess::NonStream { body, ttft_ms } => {
-            let parsed_ns = extract_non_stream_usage_and_deltas(&body);
-            let settle_res = settle_completed_request(
-                &state,
-                SettlementInput {
-                    request_id,
-                    user_id: vkey.user_id,
-                    virtual_key_id: vkey.id,
-                    virtual_key_mask: vkey.key_mask,
-                    channel_id: dispatched.winner.channel_id,
-                    channel_name: dispatched.winner.channel_name,
-                    channel_key_id: dispatched.winner.channel_key_id,
-                    logical_model: parsed_req.logical_model,
-                    input_nano_per_1m: pricing.input_nano_per_1m,
-                    cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
-                    output_nano_per_1m: pricing.output_nano_per_1m,
-                    is_stream: false,
-                    prompt_bytes: parsed_req.prompt_bytes,
-                    emitted_completion_bytes: parsed_ns.completion_bytes,
-                    exact_usage: parsed_ns.exact_usage,
-                    ttft_ms,
-                    duration_ms: elapsed_ms(request_started),
-                    failover_attempts: dispatched.failover_attempts,
-                    error_code: None,
-                },
-            )
-            .await;
-            drop(inflight_permit);
-
-            if let Err(err) = settle_res {
-                tracing::error!(error = %err.message, "non-stream settlement failed");
-                return OpenAiError::internal("Failed to settle request usage").into_response();
-            }
-
-            json_ok_response(body)
+    match auth::get_user_balance_and_status(&state.db.reader, &vkey.user_id).await {
+        Ok(Some((UserStatus::Active, _))) => {}
+        Ok(Some((UserStatus::Disabled, _))) => {
+            return ProxyAdmissionError::AccountDisabled
+                .into_anthropic_error()
+                .into_response();
         }
-        UpstreamAttemptSuccess::Stream {
-            first_chunk,
-            rest,
-            ttft_ms,
-        } => {
-            let stream_ctx = StreamSettlementContext {
-                request_id,
-                user_id: vkey.user_id,
-                virtual_key_id: vkey.id,
-                virtual_key_mask: vkey.key_mask,
-                channel_id: dispatched.winner.channel_id,
-                channel_name: dispatched.winner.channel_name,
-                channel_key_id: dispatched.winner.channel_key_id,
-                logical_model: parsed_req.logical_model,
-                input_nano_per_1m: pricing.input_nano_per_1m,
-                cached_input_nano_per_1m: pricing.cached_input_nano_per_1m,
-                output_nano_per_1m: pricing.output_nano_per_1m,
-                prompt_bytes: parsed_req.prompt_bytes,
-                ttft_ms,
-                failover_attempts: dispatched.failover_attempts,
-                request_started,
-            };
-
-            let settling_stream =
-                SettlingByteStream::new(state, stream_ctx, inflight_permit, first_chunk, rest);
-
-            let mut resp = Response::new(Body::from_stream(settling_stream));
-            *resp.status_mut() = StatusCode::OK;
-            let hdrs = resp.headers_mut();
-            hdrs.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream; charset=utf-8"),
-            );
-            hdrs.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache, no-transform"),
-            );
-            hdrs.insert(
-                header::HeaderName::from_static("x-accel-buffering"),
-                HeaderValue::from_static("no"),
-            );
-            hdrs.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            resp
+        Ok(None) => {
+            return ProxyAdmissionError::AccountNotFound
+                .into_anthropic_error()
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed querying user status for count_tokens");
+            return ProxyAdmissionError::Internal("Internal database error".to_string())
+                .into_anthropic_error()
+                .into_response();
         }
     }
+
+    let body = match extract_bounded_body(body) {
+        Ok(b) => b,
+        Err(err) => return err.into_anthropic_error().into_response(),
+    };
+
+    let parsed_req = match parse_anthropic_count_tokens_request(&body) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    if !is_model_allowed(&vkey.allowed_models, &parsed_req.logical_model) {
+        return ProxyAdmissionError::ModelNotAllowed(parsed_req.logical_model)
+            .into_anthropic_error()
+            .into_response();
+    }
+
+    match channels::get_model_pricing(&state.db.reader, &parsed_req.logical_model).await {
+        Ok(Some(p)) if p.enabled => {}
+        Ok(_) => {
+            return ProxyAdmissionError::ModelNotFound(parsed_req.logical_model)
+                .into_anthropic_error()
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed querying model pricing for count_tokens");
+            return ProxyAdmissionError::Internal("Internal database error".to_string())
+                .into_anthropic_error()
+                .into_response();
+        }
+    }
+
+    if let Err(retry_after_secs) = state.rate_limiter.check(&vkey.id, vkey.rpm_limit) {
+        return ProxyAdmissionError::RateLimited {
+            message: format!("Virtual key rate limit ({} RPM) exceeded", vkey.rpm_limit),
+            retry_after_secs,
+        }
+        .into_anthropic_error()
+        .into_response();
+    }
+
+    let candidates = match channels::select_candidates_for_model(
+        &state.db.reader,
+        &state.config.master_key,
+        &state.router_state,
+        &parsed_req.logical_model,
+        ChannelProtocol::Anthropic,
+        now_ms(),
+        MAX_CANDIDATE_ATTEMPTS,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err.message, "candidate selection failed for count_tokens");
+            return ProxyAdmissionError::Internal("Failed to select upstream route".to_string())
+                .into_anthropic_error()
+                .into_response();
+        }
+    };
+
+    if candidates.is_empty() {
+        return ProxyAdmissionError::NoHealthyChannels(parsed_req.logical_model)
+            .into_anthropic_error()
+            .into_response();
+    }
+
+    let (anthropic_version, anthropic_beta) = extract_anthropic_forward_headers(&headers);
+    let mut saw_unsupported_or_mock = false;
+    let mut last_provider_err = String::from("All upstream providers failed to count tokens");
+
+    for candidate in &candidates {
+        let normalized_url = match ssrf::validate_upstream_url(
+            &candidate.base_url,
+            state.config.allow_private_upstream,
+            state.config.dev,
+        ) {
+            Ok(url) => url,
+            Err(ssrf_err) => {
+                last_provider_err = redact_upstream_error_with_secret(
+                    &ssrf_err.to_string(),
+                    Some(candidate.api_key.expose_secret()),
+                );
+                continue;
+            }
+        };
+
+        if normalized_url.starts_with("mock://") {
+            if state.config.dev {
+                saw_unsupported_or_mock = true;
+                break;
+            }
+            continue;
+        }
+
+        let outbound_body = match build_anthropic_upstream_payload(
+            &parsed_req.raw_body,
+            &candidate.upstream_model,
+            None,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => return AnthropicError::from_openai_error(err).into_response(),
+        };
+
+        let endpoint_url =
+            channels::build_anthropic_endpoint_url(&normalized_url, "messages/count_tokens");
+        let client = state.outbound_http_client(candidate.use_outbound_proxy);
+        let timeout_dur = Duration::from_millis(
+            u64::try_from(candidate.timeout_ms.clamp(1_000, 30_000)).unwrap_or(15_000),
+        );
+
+        let mut req_builder = client
+            .post(&endpoint_url)
+            .header("x-api-key", candidate.api_key.expose_secret())
+            .header("anthropic-version", &anthropic_version)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .body(outbound_body);
+        if let Some(beta) = &anthropic_beta {
+            req_builder = req_builder.header("anthropic-beta", beta);
+        }
+
+        let resp = match tokio::time::timeout(timeout_dur, req_builder.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                let safe_err = err.without_url();
+                last_provider_err = redact_upstream_error_with_secret(
+                    &format!("upstream connection failed: {safe_err}"),
+                    Some(candidate.api_key.expose_secret()),
+                );
+                continue;
+            }
+            Err(_) => {
+                last_provider_err = format!(
+                    "upstream count_tokens timed out after {}ms",
+                    timeout_dur.as_millis()
+                );
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        let code = status.as_u16();
+        if status.is_success() {
+            let mut stream = resp.bytes_stream();
+            let mut buf = Vec::new();
+            let read_res = tokio::time::timeout(timeout_dur, async {
+                while let Some(item) = stream.next().await {
+                    let chunk = item.map_err(|e| e.without_url().to_string())?;
+                    if buf.len().saturating_add(chunk.len()) > MAX_NON_STREAM_RESPONSE_BYTES {
+                        return Err("count_tokens response exceeded maximum size".to_string());
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok::<(), String>(())
+            })
+            .await;
+
+            match read_res {
+                Ok(Ok(())) => return json_ok_response(Bytes::from(buf)),
+                Ok(Err(e)) => {
+                    last_provider_err = redact_upstream_error_with_secret(
+                        &e,
+                        Some(candidate.api_key.expose_secret()),
+                    );
+                }
+                Err(_) => {
+                    last_provider_err = "upstream count_tokens body read timed out".to_string();
+                }
+            }
+            continue;
+        }
+
+        if matches!(code, 404 | 501) {
+            saw_unsupported_or_mock = true;
+            continue;
+        }
+
+        if matches!(code, 400 | 405 | 409 | 413 | 415 | 422 | 451) {
+            let err_text = resp.text().await.unwrap_or_default();
+            let safe_msg = redact_upstream_error_with_secret(
+                err_text.trim(),
+                Some(candidate.api_key.expose_secret()),
+            );
+            let msg = if safe_msg.is_empty() {
+                format!("Upstream returned HTTP {code}")
+            } else {
+                safe_msg
+            };
+            return if code == 413 {
+                AnthropicError::request_too_large(msg).into_response()
+            } else {
+                AnthropicError::new(
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                    "invalid_request_error",
+                    msg,
+                )
+                .into_response()
+            };
+        }
+
+        last_provider_err = format!("Upstream returned HTTP {code}");
+    }
+
+    if saw_unsupported_or_mock {
+        let estimated = estimate_tokens_from_bytes(parsed_req.prompt_bytes).max(1);
+        let fallback = Bytes::from(json!({ "input_tokens": estimated }).to_string());
+        return json_ok_response(fallback);
+    }
+
+    AnthropicError::api_error(StatusCode::BAD_GATEWAY, last_provider_err).into_response()
 }
 
 pub(super) async fn embeddings_handler(
@@ -723,6 +1252,7 @@ pub(super) async fn embeddings_handler(
         &vkey,
         balance_nano_usd,
         &parsed_req.logical_model,
+        ChannelProtocol::Openai,
         parsed_req.preflight_input_bytes,
     )
     .await
@@ -799,6 +1329,7 @@ pub(super) async fn embeddings_handler(
                     prompt_bytes: parsed_req.prompt_bytes,
                     emitted_completion_bytes: 0,
                     exact_usage,
+                    partial_prompt_usage: None,
                     ttft_ms,
                     duration_ms: elapsed_ms(request_started),
                     failover_attempts: dispatched.failover_attempts,
@@ -843,11 +1374,12 @@ impl PlaygroundActiveStream {
         state: AppState,
         ctx: StreamSettlementContext,
         inflight_permit: InFlightPermit,
+        sse_protocol: SseProtocol,
         meta_event: PlaygroundStreamEvent,
         first_chunk: Bytes,
         rest: BoxByteStream,
     ) -> Self {
-        let mut accumulator = SseUsageAccumulator::new();
+        let mut accumulator = SseUsageAccumulator::with_protocol(sse_protocol);
         let mut pending_events = VecDeque::new();
         pending_events.push_back(meta_event);
 
@@ -908,6 +1440,7 @@ impl PlaygroundActiveStream {
             prompt_bytes: ctx.prompt_bytes,
             emitted_completion_bytes: self.accumulator.emitted_completion_bytes(),
             exact_usage: self.accumulator.exact_usage(),
+            partial_prompt_usage: self.accumulator.partial_prompt_usage(),
             ttft_ms: ctx.ttft_ms,
             duration_ms,
             failover_attempts: ctx.failover_attempts,
@@ -1108,7 +1641,6 @@ pub(crate) fn execute_playground_completion(
             Err(err) => return err.into_playground_stream(meta),
         };
 
-        // Build OpenAI payload Map
         let messages_json: Vec<Value> = spec
             .messages
             .iter()
@@ -1116,23 +1648,26 @@ pub(crate) fn execute_playground_completion(
             .collect();
         let prompt_bytes = extract_prompt_text_bytes(&messages_json);
 
-        let mut raw_body = Map::new();
-        raw_body.insert("model".to_string(), Value::String(logical_model.clone()));
-        raw_body.insert("messages".to_string(), Value::Array(messages_json));
-        raw_body.insert("stream".to_string(), Value::Bool(spec.stream));
+        let mut oa_raw_body = Map::new();
+        oa_raw_body.insert("model".to_string(), Value::String(logical_model.clone()));
+        oa_raw_body.insert("messages".to_string(), Value::Array(messages_json));
+        oa_raw_body.insert("stream".to_string(), Value::Bool(spec.stream));
         if let Some(max_toks) = spec.max_tokens {
-            raw_body.insert("max_tokens".to_string(), json!(max_toks));
+            oa_raw_body.insert("max_tokens".to_string(), json!(max_toks));
         }
         if let Some(temp) = spec.temperature {
-            raw_body.insert("temperature".to_string(), json!(temp));
+            oa_raw_body.insert("temperature".to_string(), json!(temp));
         }
-        let preflight_input_bytes = prompt_bytes.max(measure_json_map_text_bytes(&raw_body));
+        let preflight_input_bytes = prompt_bytes.max(measure_json_map_text_bytes(&oa_raw_body));
 
-        let AdmittedRoute {
-            pricing,
-            inflight_permit,
-            candidates,
-        } = match admit_model_and_select_candidates(
+        let (
+            AdmittedRoute {
+                pricing,
+                inflight_permit,
+                candidates,
+            },
+            selected_protocol,
+        ) = match admit_playground_route(
             &state,
             &vkey,
             balance_nano_usd,
@@ -1141,67 +1676,127 @@ pub(crate) fn execute_playground_completion(
         )
         .await
         {
-            Ok(route) => route,
+            Ok(res) => res,
             Err(err) => return err.into_playground_stream(meta),
         };
+
+        let (raw_body, endpoint) = match selected_protocol {
+            ChannelProtocol::Openai => (
+                oa_raw_body,
+                UpstreamEndpoint::ChatCompletions {
+                    is_stream: spec.stream,
+                },
+            ),
+            ChannelProtocol::Anthropic => {
+                let mut system_parts = Vec::new();
+                let mut ant_messages = Vec::new();
+                for m in &spec.messages {
+                    if m.role.eq_ignore_ascii_case("system") {
+                        if !m.content.trim().is_empty() {
+                            system_parts.push(m.content.as_str());
+                        }
+                    } else {
+                        let role = if m.role.eq_ignore_ascii_case("assistant") {
+                            "assistant"
+                        } else {
+                            "user"
+                        };
+                        ant_messages.push(json!({ "role": role, "content": m.content }));
+                    }
+                }
+                if ant_messages.is_empty() {
+                    let fallback_content = if system_parts.is_empty() {
+                        "Hello".to_string()
+                    } else {
+                        system_parts.join("\n\n")
+                    };
+                    system_parts.clear();
+                    ant_messages.push(json!({ "role": "user", "content": fallback_content }));
+                }
+                let mut ant_body = Map::new();
+                ant_body.insert("model".to_string(), Value::String(logical_model.clone()));
+                ant_body.insert(
+                    "max_tokens".to_string(),
+                    json!(spec.max_tokens.unwrap_or(4_096).max(1)),
+                );
+                ant_body.insert("messages".to_string(), Value::Array(ant_messages));
+                ant_body.insert("stream".to_string(), Value::Bool(spec.stream));
+                if !system_parts.is_empty() {
+                    ant_body.insert(
+                        "system".to_string(),
+                        Value::String(system_parts.join("\n\n")),
+                    );
+                }
+                if let Some(temp) = spec.temperature {
+                    ant_body.insert("temperature".to_string(), json!(temp));
+                }
+                (
+                    ant_body,
+                    UpstreamEndpoint::AnthropicMessages {
+                        is_stream: spec.stream,
+                        anthropic_version: "2023-06-01".to_string(),
+                        anthropic_beta: None,
+                    },
+                )
+            }
+        };
+        let sse_protocol = endpoint.sse_protocol();
 
         let last_candidate_meta = candidates
             .last()
             .map(|c| (c.channel_id.clone(), c.channel_name.clone()));
 
-        let dispatched = match dispatch_with_failover(
-            &state,
-            &candidates,
-            &raw_body,
-            UpstreamEndpoint::ChatCompletions {
-                is_stream: spec.stream,
-            },
-        )
-        .await
-        {
-            Ok(ok) => ok,
-            Err((openai_err, failover_attempts)) => {
-                let (channel_id, channel_name) = match last_candidate_meta {
-                    Some((cid, cname)) => (Some(cid), Some(cname)),
-                    None => (None, None),
-                };
-                let status_u16 = openai_err.status.as_u16();
-                let code = if openai_err.status == StatusCode::BAD_GATEWAY {
-                    "UPSTREAM_ERROR".to_string()
-                } else {
-                    "VALIDATION_FAILED".to_string()
-                };
-                let _ = record_failed_proxy_attempt(
-                    &state,
-                    FailedProxyLogInput {
-                        request_id,
-                        user_id: vkey.user_id,
-                        virtual_key_id: vkey.id,
-                        virtual_key_mask: vkey.key_mask,
-                        channel_id,
-                        channel_name,
-                        logical_model,
-                        is_stream: spec.stream,
-                        status_code: i64::from(status_u16),
-                        error_code: code.clone(),
-                        duration_ms: elapsed_ms(request_started),
-                        failover_attempts,
-                    },
-                )
-                .await;
-                return single_meta_and_error_stream(
-                    meta,
-                    status_u16,
-                    code,
-                    openai_err.message,
-                    openai_err.retry_after_secs,
-                );
-            }
-        };
+        let dispatched =
+            match dispatch_with_failover(&state, &candidates, &raw_body, endpoint).await {
+                Ok(ok) => ok,
+                Err((openai_err, failover_attempts)) => {
+                    drop(inflight_permit);
+                    let (channel_id, channel_name) = match last_candidate_meta {
+                        Some((cid, cname)) => (Some(cid), Some(cname)),
+                        None => (None, None),
+                    };
+                    let status_u16 = openai_err.status.as_u16();
+                    let code = if openai_err.status == StatusCode::BAD_GATEWAY {
+                        "UPSTREAM_ERROR".to_string()
+                    } else {
+                        "VALIDATION_FAILED".to_string()
+                    };
+                    let _ = record_failed_proxy_attempt(
+                        &state,
+                        FailedProxyLogInput {
+                            request_id,
+                            user_id: vkey.user_id,
+                            virtual_key_id: vkey.id,
+                            virtual_key_mask: vkey.key_mask,
+                            channel_id,
+                            channel_name,
+                            logical_model,
+                            is_stream: spec.stream,
+                            status_code: i64::from(status_u16),
+                            error_code: code.clone(),
+                            duration_ms: elapsed_ms(request_started),
+                            failover_attempts,
+                        },
+                    )
+                    .await;
+                    return single_meta_and_error_stream(
+                        meta,
+                        status_u16,
+                        code,
+                        openai_err.message,
+                        openai_err.retry_after_secs,
+                    );
+                }
+            };
 
         match dispatched.success {
             UpstreamAttemptSuccess::NonStream { body, ttft_ms } => {
-                let parsed_ns = extract_non_stream_usage_and_deltas(&body);
+                let parsed_ns = match selected_protocol {
+                    ChannelProtocol::Openai => extract_non_stream_usage_and_deltas(&body),
+                    ChannelProtocol::Anthropic => {
+                        extract_anthropic_non_stream_usage_and_deltas(&body)
+                    }
+                };
                 let duration_ms = elapsed_ms(request_started);
                 let settle_res = settle_completed_request(
                     &state,
@@ -1221,6 +1816,7 @@ pub(crate) fn execute_playground_completion(
                         prompt_bytes,
                         emitted_completion_bytes: parsed_ns.completion_bytes,
                         exact_usage: parsed_ns.exact_usage,
+                        partial_prompt_usage: None,
                         ttft_ms,
                         duration_ms,
                         failover_attempts: dispatched.failover_attempts,
@@ -1284,6 +1880,7 @@ pub(crate) fn execute_playground_completion(
                     state,
                     ctx,
                     inflight_permit,
+                    sse_protocol,
                     meta,
                     first_chunk,
                     rest,

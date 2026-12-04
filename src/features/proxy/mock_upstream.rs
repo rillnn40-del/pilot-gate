@@ -12,7 +12,9 @@ use futures_util::{Stream, stream};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::domain::{extract_embeddings_input_bytes, extract_prompt_text_bytes};
+use super::domain::{
+    extract_embeddings_input_bytes, extract_prompt_text_bytes, measure_json_payload_text_bytes,
+};
 use crate::features::channels::UpstreamCandidate;
 use crate::shared::error::now_ms;
 use crate::shared::money::estimate_tokens_from_bytes;
@@ -118,7 +120,9 @@ pub(super) enum UpstreamAttemptSuccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MockEndpoint {
     ChatCompletions { is_stream: bool },
+    Responses { is_stream: bool },
     Embeddings,
+    AnthropicMessages { is_stream: bool },
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +164,15 @@ fn parse_mock_query(parsed: &Url) -> MockQueryOptions {
 
 fn format_sse_data(value: &Value) -> Bytes {
     let mut buf = String::from("data: ");
+    buf.push_str(&value.to_string());
+    buf.push_str("\n\n");
+    Bytes::from(buf)
+}
+
+fn format_sse_named_event(event_name: &str, value: &Value) -> Bytes {
+    let mut buf = String::from("event: ");
+    buf.push_str(event_name);
+    buf.push_str("\ndata: ");
     buf.push_str(&value.to_string());
     buf.push_str("\n\n");
     Bytes::from(buf)
@@ -340,6 +353,327 @@ pub(super) async fn execute_mock_candidate(
 
         return Ok(UpstreamAttemptSuccess::NonStream {
             body: Bytes::from(resp_obj.to_string()),
+            ttft_ms: elapsed_ms(started),
+        });
+    }
+
+    if let MockEndpoint::Responses { is_stream } = endpoint {
+        let mut resp_prompt_bytes = req_json
+            .get("input")
+            .map(measure_json_payload_text_bytes)
+            .unwrap_or(8);
+        if let Some(instr) = req_json.get("instructions") {
+            resp_prompt_bytes =
+                resp_prompt_bytes.saturating_add(measure_json_payload_text_bytes(instr));
+        }
+        let prompt_tokens = query
+            .prompt_tokens
+            .unwrap_or_else(|| estimate_tokens_from_bytes(resp_prompt_bytes).max(4));
+        let cached_tokens = query.cached_tokens.unwrap_or(0).min(prompt_tokens);
+        let model_lower = upstream_model.to_ascii_lowercase();
+        let emit_reasoning = query.reasoning.unwrap_or_else(|| {
+            host == "reasoning" || model_lower.contains("deepseek") || model_lower.contains("r1")
+        });
+        let resp_id = format!("resp_mock_{}", (now_ms() / 1_000).max(0));
+
+        if !is_stream {
+            if host == "drop-midstream" {
+                return Err(UpstreamAttemptError::provider_failure(
+                    Some(502),
+                    None,
+                    "mock://drop-midstream aborted responses call".to_string(),
+                ));
+            }
+            let content_text = format!("Deterministic mock response from {upstream_model}.");
+            let completion_tokens = query
+                .completion_tokens
+                .unwrap_or_else(|| estimate_tokens_from_bytes(content_text.len()).max(6));
+            let mut output_items = Vec::new();
+            if emit_reasoning {
+                output_items.push(json!({
+                    "type": "reasoning",
+                    "summary": [{ "type": "summary_text", "text": "Reasoning summary." }]
+                }));
+            }
+            output_items.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": content_text }]
+            }));
+            let mut obj = json!({
+                "id": resp_id,
+                "object": "response",
+                "status": "completed",
+                "model": upstream_model,
+                "output": output_items,
+            });
+            if host != "no-usage"
+                && let Some(m) = obj.as_object_mut()
+            {
+                m.insert(
+                    "usage".to_string(),
+                    json!({
+                        "input_tokens": prompt_tokens,
+                        "input_tokens_details": { "cached_tokens": cached_tokens },
+                        "output_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+                    }),
+                );
+            }
+            return Ok(UpstreamAttemptSuccess::NonStream {
+                body: Bytes::from(obj.to_string()),
+                ttft_ms: elapsed_ms(started),
+            });
+        }
+
+        let mut planned: VecDeque<Result<Bytes, UpstreamStreamError>> = VecDeque::new();
+        planned.push_back(Ok(format_sse_named_event(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": resp_id, "status": "in_progress", "model": upstream_model }
+            }),
+        )));
+
+        if host == "drop-midstream" {
+            planned.push_back(Ok(format_sse_named_event(
+                "response.output_text.delta",
+                &json!({ "type": "response.output_text.delta", "delta": "Partial responses stream." }),
+            )));
+            planned.push_back(Err(UpstreamStreamError::Interrupted(
+                "mock midstream connection reset".to_string(),
+            )));
+        } else {
+            let mut emitted_bytes = 0_usize;
+            if emit_reasoning {
+                let r_txt = "Planning response... ";
+                emitted_bytes += r_txt.len();
+                planned.push_back(Ok(format_sse_named_event(
+                    "response.reasoning_summary_text.delta",
+                    &json!({ "type": "response.reasoning_summary_text.delta", "delta": r_txt }),
+                )));
+            }
+            for piece in ["Pilot ", "Responses ", "ok."] {
+                emitted_bytes += piece.len();
+                planned.push_back(Ok(format_sse_named_event(
+                    "response.output_text.delta",
+                    &json!({ "type": "response.output_text.delta", "delta": piece }),
+                )));
+            }
+            let completion_tokens = query
+                .completion_tokens
+                .unwrap_or_else(|| estimate_tokens_from_bytes(emitted_bytes).max(6));
+            let completed_payload = if host == "no-usage" {
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": resp_id, "status": "completed", "model": upstream_model }
+                })
+            } else {
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "status": "completed",
+                        "model": upstream_model,
+                        "usage": {
+                            "input_tokens": prompt_tokens,
+                            "input_tokens_details": { "cached_tokens": cached_tokens },
+                            "output_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens.saturating_add(completion_tokens)
+                        }
+                    }
+                })
+            };
+            planned.push_back(Ok(format_sse_named_event(
+                "response.completed",
+                &completed_payload,
+            )));
+        }
+
+        let first_chunk = match planned.pop_front() {
+            Some(Ok(b)) => b,
+            _ => Bytes::new(),
+        };
+        let per_chunk_delay_ms = query.chunk_delay_ms.unwrap_or(0);
+        let rest = stream::unfold(planned, move |mut queue| async move {
+            let next_item = queue.pop_front()?;
+            if per_chunk_delay_ms > 0
+                && tokio::time::timeout(
+                    timeout_dur,
+                    tokio::time::sleep(Duration::from_millis(per_chunk_delay_ms)),
+                )
+                .await
+                .is_err()
+            {
+                return Some((Err(UpstreamStreamError::TimedOut), VecDeque::new()));
+            }
+            Some((next_item, queue))
+        });
+        return Ok(UpstreamAttemptSuccess::Stream {
+            first_chunk,
+            rest: Box::pin(rest),
+            ttft_ms: elapsed_ms(started),
+        });
+    }
+
+    if let MockEndpoint::AnthropicMessages { is_stream } = endpoint {
+        let mut ant_prompt_bytes = req_json
+            .get("messages")
+            .map(measure_json_payload_text_bytes)
+            .unwrap_or(8);
+        if let Some(sys) = req_json.get("system") {
+            ant_prompt_bytes =
+                ant_prompt_bytes.saturating_add(measure_json_payload_text_bytes(sys));
+        }
+        let prompt_tokens = query
+            .prompt_tokens
+            .unwrap_or_else(|| estimate_tokens_from_bytes(ant_prompt_bytes).max(4));
+        let cache_read = query.cached_tokens.unwrap_or(0).min(prompt_tokens);
+        let uncached_input = prompt_tokens.saturating_sub(cache_read);
+        let emit_reasoning = query.reasoning.unwrap_or(host == "reasoning");
+        let msg_id = format!("msg_mock_{}", (now_ms() / 1_000).max(0));
+
+        if !is_stream {
+            if host == "drop-midstream" {
+                return Err(UpstreamAttemptError::provider_failure(
+                    Some(502),
+                    None,
+                    "mock://drop-midstream aborted anthropic message".to_string(),
+                ));
+            }
+            let content_text = format!("Deterministic Anthropic reply from {upstream_model}.");
+            let completion_tokens = query
+                .completion_tokens
+                .unwrap_or_else(|| estimate_tokens_from_bytes(content_text.len()).max(6));
+            let mut blocks = Vec::new();
+            if emit_reasoning {
+                blocks.push(json!({
+                    "type": "thinking",
+                    "thinking": "Evaluating request via Anthropic mock."
+                }));
+            }
+            blocks.push(json!({ "type": "text", "text": content_text }));
+            let obj = json!({
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": upstream_model,
+                "content": blocks,
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": uncached_input,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cache_read,
+                    "output_tokens": completion_tokens
+                }
+            });
+            return Ok(UpstreamAttemptSuccess::NonStream {
+                body: Bytes::from(obj.to_string()),
+                ttft_ms: elapsed_ms(started),
+            });
+        }
+
+        let mut planned: VecDeque<Result<Bytes, UpstreamStreamError>> = VecDeque::new();
+        planned.push_back(Ok(format_sse_named_event(
+            "message_start",
+            &json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": upstream_model,
+                    "content": [],
+                    "usage": {
+                        "input_tokens": uncached_input,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": cache_read,
+                        "output_tokens": 0
+                    }
+                }
+            }),
+        )));
+
+        if host == "drop-midstream" {
+            planned.push_back(Ok(format_sse_named_event(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": "Partial Anthropic stream before drop." }
+                }),
+            )));
+            planned.push_back(Err(UpstreamStreamError::Interrupted(
+                "mock anthropic midstream connection reset".to_string(),
+            )));
+        } else {
+            let mut emitted_bytes = 0_usize;
+            if emit_reasoning {
+                let th = "Thinking carefully... ";
+                emitted_bytes += th.len();
+                planned.push_back(Ok(format_sse_named_event(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": { "type": "thinking_delta", "thinking": th }
+                    }),
+                )));
+            }
+            for piece in ["Claude ", "Gate ", "ready."] {
+                emitted_bytes += piece.len();
+                planned.push_back(Ok(format_sse_named_event(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": { "type": "text_delta", "text": piece }
+                    }),
+                )));
+            }
+            let completion_tokens = query
+                .completion_tokens
+                .unwrap_or_else(|| estimate_tokens_from_bytes(emitted_bytes).max(6));
+            planned.push_back(Ok(format_sse_named_event(
+                "message_delta",
+                &json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": completion_tokens }
+                }),
+            )));
+            planned.push_back(Ok(format_sse_named_event(
+                "message_stop",
+                &json!({ "type": "message_stop" }),
+            )));
+        }
+
+        let first_chunk = match planned.pop_front() {
+            Some(Ok(b)) => b,
+            _ => Bytes::new(),
+        };
+        let per_chunk_delay_ms = if host == "slow-stream" {
+            query.chunk_delay_ms.unwrap_or(80)
+        } else {
+            query.chunk_delay_ms.unwrap_or(0)
+        };
+        let rest = stream::unfold(planned, move |mut queue| async move {
+            let next_item = queue.pop_front()?;
+            if per_chunk_delay_ms > 0
+                && tokio::time::timeout(
+                    timeout_dur,
+                    tokio::time::sleep(Duration::from_millis(per_chunk_delay_ms)),
+                )
+                .await
+                .is_err()
+            {
+                return Some((Err(UpstreamStreamError::TimedOut), VecDeque::new()));
+            }
+            Some((next_item, queue))
+        });
+        return Ok(UpstreamAttemptSuccess::Stream {
+            first_chunk,
+            rest: Box::pin(rest),
             ttft_ms: elapsed_ms(started),
         });
     }
