@@ -83,6 +83,23 @@ export interface RegisterRequest {
   inviteCode: string;
 }
 
+export interface ChangePasswordRequest {
+  currentPassword: string;
+  newPassword: string;
+}
+
+export interface ChangePasswordResponse {
+  serverNowMs: number;
+}
+
+export interface ResetTenantPasswordRequest {
+  newPassword: string;
+}
+
+export interface ResetTenantPasswordResponse {
+  serverNowMs: number;
+}
+
 export type LedgerKind = "redeem" | "admin_adjust" | "usage_charge";
 
 export interface WalletBucketDto {
@@ -141,6 +158,7 @@ export interface InviteCodeDto {
   createdBy: string;
   usedBy: string | null;
   usedAtMs: number | null;
+  revokedAtMs: number | null;
   expiresAtMs: number | null;
   createdAtMs: number;
 }
@@ -152,8 +170,18 @@ export interface RedemptionCodeDto {
   createdBy: string;
   redeemedBy: string | null;
   redeemedAtMs: number | null;
+  revokedAtMs: number | null;
   expiresAtMs: number | null;
   createdAtMs: number;
+}
+
+export interface AdminTenantsSummaryDto {
+  totalUsers: number;
+  activeUsers: number;
+  totalInvites: number;
+  unusedInvites: number;
+  totalRedemptions: number;
+  unredeemedTotalNanoUsd: number;
 }
 
 export interface AdminTenantsResponse {
@@ -161,6 +189,17 @@ export interface AdminTenantsResponse {
   users: AdminUserDto[];
   inviteCodes: InviteCodeDto[];
   redemptionCodes: RedemptionCodeDto[];
+  summary: AdminTenantsSummaryDto;
+}
+
+export interface RevokeInviteResponse {
+  serverNowMs: number;
+  code: InviteCodeDto;
+}
+
+export interface RevokeRedemptionResponse {
+  serverNowMs: number;
+  code: RedemptionCodeDto;
 }
 
 export interface AdjustBalanceRequest {
@@ -248,10 +287,14 @@ export interface ChannelKeyDto {
   createdAtMs: number;
 }
 
+export type ChannelProtocol = "openai" | "anthropic";
+
 export interface ChannelDto {
   id: string;
   name: string;
   baseUrl: string;
+  upstreamProtocol: ChannelProtocol;
+  useOutboundProxy: boolean;
   priority: number;
   weight: number;
   enabled: boolean;
@@ -272,6 +315,8 @@ export interface ListChannelsResponse {
 export interface CreateChannelRequest {
   name: string;
   baseUrl: string;
+  upstreamProtocol?: ChannelProtocol;
+  useOutboundProxy?: boolean;
   priority: number;
   weight: number;
   enabled?: boolean;
@@ -285,12 +330,28 @@ export interface UpdateChannelRequest {
   expectedVersion: number;
   name?: string;
   baseUrl?: string;
+  upstreamProtocol?: ChannelProtocol;
+  useOutboundProxy?: boolean;
   priority?: number;
   weight?: number;
   enabled?: boolean;
   injectIncludeUsage?: boolean;
   modelMap?: Record<string, string>;
   timeoutMs?: number;
+}
+
+export interface TestChannelRequest {
+  keyId?: string;
+}
+
+export interface TestChannelResponse {
+  serverNowMs: number;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  testedKeyMask: string;
+  message: string;
+  discoveredModels: string[];
 }
 
 export interface AddChannelKeyRequest {

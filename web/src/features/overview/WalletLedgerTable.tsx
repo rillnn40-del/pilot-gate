@@ -68,7 +68,7 @@ export function WalletLedgerTable({
     <Panel
       eyebrow="WALLET LEDGER"
       title="钱包账本流水"
-      description="按时间倒序记录兑换码核销、管理员手动调额与每次流式/非流式模型调用的定点纳美元结算明细。"
+      description="按时间倒序记录兑换码核销、管理员手动调额与每次模型调用的实时扣费流水。"
       action={
         items.length > 0 ? (
           <ToggleGroup
@@ -121,7 +121,7 @@ export function WalletLedgerTable({
           <div className="flex flex-col gap-1">
             <p className="text-sm font-medium text-foreground">暂无账本收支流水</p>
             <p className="max-w-md text-xs text-muted-foreground">
-              核销首枚充值兑换码或使用虚拟子 Key 发起请求后，每一笔纳美元变动与变动后余额都将在此留痕。
+              核销首枚充值兑换码或使用虚拟子 Key 发起请求后，每一笔收支变动与最新余额都将在此留痕。
             </p>
           </div>
           {onFocusRedeemInput && (

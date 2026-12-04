@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type {
+  AdminTenantsResponse,
   ApiErrorEnvelope,
   BootstrapResponse,
   CreateKeyResponse,
@@ -8,6 +9,7 @@ import type {
   ListKeysResponse,
   ListLogsResponse,
   RedeemResponse,
+  TestChannelResponse,
   UpdateKeyResponse,
   WalletOverviewResponse,
 } from "../types";
@@ -649,5 +651,115 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
       (JSON.parse(okPrice.body) as { pricing: { cachedInputNanoPer1m: number | null } }).pricing
         .cachedInputNanoPer1m,
     ).toBe(70_000_000);
+  });
+
+  it("支持 v0.3 运维接口：本人改密、重置租户密码、券码作废防核销、渠道协议测活与有界租户汇总", async () => {
+    const engine = createMockEngine({ adminPath: "/console" });
+    const boot = JSON.parse(
+      (
+        await engine.handleRequest({
+          method: "GET",
+          url: "/console/api/bootstrap",
+          headers: { host: "127.0.0.1:5173" },
+        })
+      ).body,
+    ) as BootstrapResponse;
+    const csrf = boot.session.csrfToken;
+
+    // 1. 数据面 /v1/models 支持 x-api-key 鉴权
+    const modelsRes = await engine.handleRequest({
+      method: "GET",
+      url: "/v1/models",
+      headers: { host: "127.0.0.1:5173", "x-api-key": "sk-pilot-7f3a8b9c0d1e2f3a9c1d" },
+    });
+    expect(modelsRes.status).toBe(200);
+
+    // 2. 本人改密：错密返回 401 INVALID_CREDENTIALS，正确改密返回 200
+    const badPw = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/auth/password",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ currentPassword: "wrong-password", newPassword: "NewStrongPass#2026" }),
+    });
+    expect(badPw.status).toBe(401);
+    expect((JSON.parse(badPw.body) as ApiErrorEnvelope).error.code).toBe("INVALID_CREDENTIALS");
+
+    const okPw = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/auth/password",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ currentPassword: "pilot-admin-123", newPassword: "NewStrongPass#2026" }),
+    });
+    expect(okPw.status).toBe(200);
+
+    // 3. 管理员重置租户密码：拦截重置自身，允许重置普通租户
+    const selfReset = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/admin/tenants/users/usr_admin/reset-password",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ newPassword: "AnotherStrongPass#2026" }),
+    });
+    expect(selfReset.status).toBe(400);
+
+    const aliceReset = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/admin/tenants/users/usr_alice/reset-password",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ newPassword: "AliceResetPass#2026" }),
+    });
+    expect(aliceReset.status).toBe(200);
+
+    // 4. 作废未核销兑换码与邀请码，验证核销拦截与已核销 409 保护
+    const revokeUsed = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/admin/codes/redemptions/PILOT-GIFT-USED/revoke",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf },
+    });
+    expect(revokeUsed.status).toBe(409);
+
+    const revokeOk = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/admin/codes/redemptions/PILOT-GIFT-10USD/revoke",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf },
+    });
+    expect(revokeOk.status).toBe(200);
+
+    const redeemRevoked = await engine.handleRequest({
+      method: "POST",
+      url: "/console/api/wallet/redeem",
+      headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ code: "PILOT-GIFT-10USD" }),
+    });
+    expect(redeemRevoked.status).toBe(400);
+    expect((JSON.parse(redeemRevoked.body) as ApiErrorEnvelope).error.code).toBe("CODE_INVALID");
+
+    // 5. 有界 GET /admin/tenants?limit=1 仍返回精确全局 summary
+    const tenantsBounded = JSON.parse(
+      (
+        await engine.handleRequest({
+          method: "GET",
+          url: "/console/api/admin/tenants?limit=1",
+          headers: { host: "127.0.0.1:5173" },
+        })
+      ).body,
+    ) as AdminTenantsResponse;
+    expect(tenantsBounded.users).toHaveLength(1);
+    expect(tenantsBounded.summary.totalUsers).toBe(2);
+    expect(tenantsBounded.summary.unredeemedTotalNanoUsd).toBe(0);
+
+    // 6. 渠道连通性探测 POST /admin/channels/:id/test
+    const probeOk = JSON.parse(
+      (
+        await engine.handleRequest({
+          method: "POST",
+          url: "/console/api/admin/channels/ch_openai_primary/test",
+          headers: { host: "127.0.0.1:5173", "x-csrf-token": csrf, "content-type": "application/json" },
+          body: JSON.stringify({}),
+        })
+      ).body,
+    ) as TestChannelResponse;
+    expect(probeOk.ok).toBe(true);
+    expect(probeOk.statusCode).toBe(200);
+    expect(probeOk.discoveredModels.length).toBeGreaterThan(0);
   });
 });

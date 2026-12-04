@@ -12,6 +12,7 @@ import {
   isKeyInCooldown,
   parseModelMapText,
   serializeModelMapText,
+  shouldWarnMissingOpenAiV1Path,
   sortChannels,
   summarizeChannelHealth,
   summarizeChannelsFleet,
@@ -38,6 +39,8 @@ function makeChannel(overrides: Partial<ChannelDto> = {}): ChannelDto {
     id: "ch_1",
     name: "OpenAI US-East 主力池",
     baseUrl: "https://api.openai.com/v1",
+    upstreamProtocol: "openai",
+    useOutboundProxy: true,
     priority: 1,
     weight: 100,
     enabled: true,
@@ -226,5 +229,13 @@ describe("channels domain model — 冷却计时、健康度聚合、优先级�
         nested: { a: true, b: undefined },
       }),
     ).toBe(3);
+  });
+
+  it("仅在 OpenAI 协议且 Base URL 缺少路径时提示补充 /v1，Anthropic 与 mock:// 不误报", () => {
+    expect(shouldWarnMissingOpenAiV1Path("openai", "https://api.openai.com")).toBe(true);
+    expect(shouldWarnMissingOpenAiV1Path("openai", "https://api.openai.com/")).toBe(true);
+    expect(shouldWarnMissingOpenAiV1Path("openai", "https://api.openai.com/v1")).toBe(false);
+    expect(shouldWarnMissingOpenAiV1Path("openai", "mock://deterministic")).toBe(false);
+    expect(shouldWarnMissingOpenAiV1Path("anthropic", "https://api.anthropic.com")).toBe(false);
   });
 });

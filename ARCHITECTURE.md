@@ -10,18 +10,18 @@ Pilot Gate 在单一进程与端口上同时承载两个物理隔离的 HTTP 平
 
 ```mermaid
 flowchart LR
-    Client["OpenAI SDK / 下游应用"] -->|"Bearer sk-pilot-..."| DataPlane["数据面 /v1/*"]
+    Client["OpenAI / Anthropic SDK / CLI"] -->|"Bearer 或 x-api-key (sk-pilot-...)"| DataPlane["数据面 /v1/*"]
     Browser["管理员 / 租户浏览器"] -->|"HttpOnly Cookie (Path=/console) + CSP Nonce"| ControlPlane["管控面 /console/*"]
-    DataPlane --> Guard["SHA-256 鉴权 + Governor RPM + 两级余额与在途并发预检"]
-    Guard --> Router["优先级 -> 权重 -> 号池轮询 (首包前 429/5xx 故障切换)"]
-    Router --> Upstream["外部 OpenAI 兼容端点 / --dev 进程内 mock://"]
+    DataPlane --> Guard["SHA-256 鉴权 + Governor RPM + 预估输入成本与在途并发预检"]
+    Guard --> Router["按协议隔离 -> 优先级 -> 权重 -> 号池轮询 (首包前故障切换)"]
+    Router --> Upstream["OpenAI / Anthropic 上游端点 (直连/受控代理双池) / --dev mock://"]
     Upstream -->|"流结束后 <5ms BEGIN IMMEDIATE"| WriterPool["SQLite 单写池 (max_conns=1)"]
     ControlPlane --> ReaderPool["SQLite 多读池 (query_only=ON)"]
     ControlPlane --> WriterPool
-    WriterPool -->|"脱敏事件摘要"| LiveBus["tokio::sync::broadcast -> 管理端 1Hz SSE"]
+    WriterPool -->|"脱敏事件摘要"| LiveBus["tokio::sync::broadcast -> 管理端实时 SSE"]
 ```
 
-- **数据面（`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`）**：仅认 `Authorization: Bearer sk-pilot-...`，忽略一切 Cookie，免疫跨站请求伪造；仅在 `/v1` 子树内局部挂载无凭据（禁止 `allow_credentials(true)`）的 `CorsLayer`，放行浏览器端直连 SDK 的 `OPTIONS` 预检，绝不外溢至管控面。
+- **数据面（`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`）**：同时支持 `Authorization: Bearer sk-pilot-...` 与 `x-api-key: sk-pilot-...`，忽略一切 Cookie，免疫跨站请求伪造；仅在 `/v1` 子树内局部挂载无凭据（禁止 `allow_credentials(true)`）的 `CorsLayer`（放行 `authorization`, `content-type`, `x-api-key`, `anthropic-version`, `anthropic-beta`），绝不外溢至管控面。不做跨协议有损 AST 互转，按渠道 `upstream_protocol` 严格同构选路。
 - **管控面（`{ADMIN_PATH}/*`，默认 `/console`）**：托管单包内嵌 SPA 静态资源与 `{ADMIN_PATH}/api/*` 接口，会话 Cookie（`pilot_session`）的 `Path` 严格收敛于 `{ADMIN_PATH}`，写操作强制执行 `Origin`（缺失时降级校验 `Referer`）对 `Host` 同源与常量时间 `X-CSRF-Token` 双重校验，并统一注入防点击劫持与禁索引安全响应头（`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Robots-Tag: noindex, nofollow`）。
 
 ---
@@ -44,25 +44,25 @@ pilot-gate/
 ├── scripts/
 │   ├── verify.ps1                 # Windows PowerShell 10 步全栈一键验收门禁脚本
 │   └── verify.sh                  # Linux / macOS POSIX 10 步全栈一键验收门禁脚本
-├── migrations/                    # SQLite 表结构唯一真相源（0001 基线 + 0002 缓存折扣与能力扩展）
+├── migrations/                    # SQLite 表结构唯一真相源（0001 基线 + 0002 缓存折扣 + 0003 双协议与运维扩展）
 ├── src/
-│   ├── main.rs                    # 唯一入口：强类型配置校验、双池建立、后台维护协程、信号监听与优雅停机
-│   ├── app.rs                     # 路由总装（/v1 局部 CORS + /console 严格同源）、RequestId / 安全头与定时小批清理
+│   ├── main.rs                    # 唯一入口：强类型配置校验、直连/受控代理双池建立、后台维护、优雅停机排空
+│   ├── app.rs                     # 路由总装（/v1 局部 CORS + /console 严格同源）、RequestId / 安全头与限时结算排空
 │   ├── shared/                    # 零业务反向依赖的深模块底座（严禁建杂糅 utils/）
-│   │   ├── config.rs              # clap CLI + Env 解析、受信任代理 CIDR 与在途并发/日志保留期校验
+│   │   ├── config.rs              # clap CLI + Env 解析、受控出站代理 URL、受信任反代 CIDR 与并发/日志保留期校验
 │   │   ├── db.rs                  # SQLite 六项 PRAGMA、多读池与单写池及内嵌迁移封装
 │   │   ├── crypto.rs              # Argon2id、AES-256-GCM、SHA-256 与密钥掩码
-│   │   ├── error.rs               # 对偶前端 L1 的错误信封（含 serverNowMs 时钟校准字段）与 OpenAI 错误映射
+│   │   ├── error.rs               # 管控面错误信封（含 serverNowMs）与 OpenAI / Anthropic 原生错误信封映射
 │   │   ├── money.rs               # i64/i128 纳美元向上取整算术、Prompt Caching 折扣分拆与断流兜底估算
-│   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层单次解析 SsrfSafeDnsResolver
+│   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层 SsrfSafeDnsResolver（含容器代理主机名放行）
 │   │   └── embedded_spa.rs        # rust-embed 托管、双斜杠归一化、全局 __CSP_NONCE__ 注入与防穿越/防吞 404
 │   └── features/                  # 垂直业务切片（内聚领域纯函数 + SQL + Handler）
-│       ├── auth/                  # 邀请码开户、受信任代理真实 IP 限流、会话 Cookie、CSRF 守卫、过期会话小批清理
-│       ├── billing/               # 钱包账本（永久保留不自动裁剪）、兑换码原子核销、管理员调额、分桶统计
-│       ├── keys/                  # 虚拟子 Key 生命周期、乐观锁、governor RPM 限流与 UserInFlightLimiter 并发软水位线
-│       ├── channels/              # 渠道（含 inject_include_usage 开关）与加密号池、含缓存折扣单价的模型目录、熔断选路
-│       ├── proxy/                 # /v1/models + /chat/completions + /embeddings 转发、Prompt Cache 提取、mock:// 仿真器
-│       └── observability/         # 键集游标日志（含 cached_tokens 与超期小批清理）、Playground 对偶流、1Hz 实时 SSE
+│       ├── auth/                  # 邀请码开户与作废、本人改密、重置租户密码、真实 IP 限流、Cookie/CSRF 与过期会话清理
+│       ├── billing/               # 钱包账本（永久保留）、兑换码核销与作废、管理员调额、有界租户汇总与分桶统计
+│       ├── keys/                  # 虚拟子 Key 生命周期、乐观锁、governor RPM 限流与预估输入成本在途并发守卫
+│       ├── channels/              # 双协议渠道（含代理开关、连通性探测与模型发现）、加密号池、模型目录与三档精细选路
+│       ├── proxy/                 # OpenAI (/chat/completions, /responses, /embeddings) + Anthropic (/messages, /count_tokens) 原生透传计费
+│       └── observability/         # 键集游标日志（含 cached_tokens 与超期小批清理）、双协议 Playground 对偶流、实时 SSE
 ├── tests/                         # 真实 SQLite 并发事务、代理全链路、运行态加固与增量迁移集成测试
 └── web/                           # React 19 + Vite 8 (Rolldown) + Tailwind v4 + sunset-paper-ui
     ├── scripts/contrast.py        # 74 组浅/深色 WCAG AA 自动审计脚本
@@ -110,7 +110,7 @@ pilot-gate/
    - 渲染时全局重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}` 及全部 `__CSP_NONCE__` 占位符；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
 2. **双平面对偶错误信封**：
    - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
-   - **数据面（`/v1/*`）**：兼容 OpenAI SDK 标准错误 `{ "error": { "message", "type", "code" } }`，区分 `429 insufficient_quota`（余额或子 Key 配额耗尽）与 `429 rate_limit_exceeded`（RPM 限流带 `Retry-After`）。
+   - **数据面（`/v1/*`）**：OpenAI 路由返回 `{ "error": { "message", "type", "code" } }`，`/v1/messages*` 路由返回 Anthropic SDK 标准 `{ "type": "error", "error": { "type", "message" } }`（限流均携带 `Retry-After`）。
 3. **受控 SSE 四帧与心跳看门狗契约**：
    - `POST {ADMIN_PATH}/api/playground/completions` 按序发送扁平 JSON 帧 `event: meta` → `event: delta` → `event: done`（或异常时 `event: error`）。
    - `GET {ADMIN_PATH}/api/admin/live/sse` 首包发 `event: meta`（含最近 30s 桶快照与最近脱敏事件），随后推送 `event: tick` / `event: request`，每 `15s` 发送 `: ping\n\n` 心跳（前端配 `37.5s` 看门狗自动重连），优雅停机时发 `event: done` 闭合。
@@ -126,7 +126,7 @@ pilot-gate/
 | 编号 | 决策结论 | 为什么刻意这么做（拒绝的替代方案及原因） |
 |---|---|---|
 | **ADR-01** | **Vite 8 单包同步构建（`rolldownOptions.output.codeSplitting: false`），禁路由懒加载** | 后端执行无 `'self'` 的严格 `script-src 'nonce-{random}'` CSP；ES 动态 `import("./chunk.js")` 无法自动继承入口脚本 nonce 会被浏览器直接拦截，且总包约 `1 MB`（gzip `~331 kB`）的工具面板同步直引可换取切页 `0ms` 零骨架闪烁。 |
-| **ADR-02** | **准入余额预检 + 在途并发软水位线 + 流结束后原子实扣** | 大多数 OpenAI 兼容客户端不传 `max_tokens`，若按模型上下文上限预冻结会导致小余额正常请求被误拒；改为首路在途核验余额 `> 0`、多并发叠加软水位预留防微额并发透支，流结束后毫秒级原子扣减并在事务提交后由 RAII 释放并发槽位。 |
+| **ADR-02** | **单包及在途预估输入成本守卫 + 并发软水位线 + 流结束后限时排空原子实扣** | 大多数客户端不传 `max_tokens`，按模型上下文上限预冻结会误拒小余额请求，但完全不测算输入体积又会被单包长上下文以极小余额透支；因此在准入时累加在途预估输入成本并在多并发下叠加软水位预留，流结束后在 `< 5ms` `BEGIN IMMEDIATE` 内原子扣减（停机时由 `SettlementTracker` 最长等待 `10s` 排空落账）。 |
 | **ADR-03** | **仅在流式首包（TTFT）刷出前执行跨 Key / 跨渠道自动故障切换** | 一旦已向客户端发出 HTTP `200 text/event-stream` 及部分 chunk，中途静默拼接另一模型的上下文会产生语义错乱的数据损坏；首包后中断统一闭合流并按已吐出内容估算结算。 |
 | **ADR-04** | **SQLite 物理拆分为多连接只读池 + `max_connections(1)` 单写池（`BEGIN IMMEDIATE`）** | 即便开启 WAL，SQLite 同一时刻也只有一个写者；默认的 `DEFERRED` 事务先读后写升级锁时会绕过 `busy_timeout` 瞬抛 `SQLITE_BUSY`。应用层单写池排队 + 事务外完成网络/加密计算可彻底消灭锁库。 |
 | **ADR-05** | **`shadcn/ui` 显式锁定 `--base radix` 而非 2026 默认 Base UI** | 本项目锁定的 L3 视觉系统 `sunset-paper-ui` 提供的精确组件重绘配方基于 Radix `asChild` 与 `data-[state=*]` 选择器；锁定 `--base radix` 可实现零漂移原样落地。 |

@@ -130,7 +130,7 @@ export interface MetadataCapsule {
 export const DEFAULT_MAX_TOKENS = 1024;
 export const DEFAULT_TEMPERATURE = 0.7;
 export const DEFAULT_SYSTEM_PROMPT = "你是一名严谨简洁的软件架构师，回答直接给出结论与关键依据。";
-export const DEFAULT_USER_PROMPT = "请用三句话说明 Pilot Gate 如何通过纳美元定点整数避免浮点计费误差。";
+export const DEFAULT_USER_PROMPT = "请用三句话介绍 Pilot Gate 多协议网关的核心特性与使用方式。";
 
 export function createDefaultPlaygroundDraft(defaultModel = "gpt-4o-mini"): PlaygroundDraft {
   return {

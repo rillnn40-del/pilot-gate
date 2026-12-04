@@ -1,4 +1,4 @@
-import type { ChannelDto, ChannelKeyDto } from "../../../shared/types";
+import type { ChannelDto, ChannelKeyDto, ChannelProtocol } from "../../../shared/types";
 
 export type ChannelStatusFilter = "all" | "healthy" | "cooling" | "disabled";
 
@@ -178,6 +178,7 @@ function matchesChannelQuery(channel: ChannelDto, trimmedLowerQuery: string): bo
   if (!trimmedLowerQuery) return true;
   if (channel.name.toLowerCase().includes(trimmedLowerQuery)) return true;
   if (channel.baseUrl.toLowerCase().includes(trimmedLowerQuery)) return true;
+  if (channel.upstreamProtocol.toLowerCase().includes(trimmedLowerQuery)) return true;
   if (formatPriorityCode(channel.priority).toLowerCase() === trimmedLowerQuery) return true;
 
   for (const [logical, upstream] of Object.entries(channel.modelMap)) {
@@ -349,4 +350,24 @@ export function countDirtyFields(dirtyFields: unknown): number {
     count += countDirtyFields(val);
   }
   return count;
+}
+
+/**
+ * 当渠道接口协议为 OpenAI 兼容且 Base URL 为合法 HTTP(S) 根路径（无 /v1 等子路径）时返回 true，
+ * 用于在输入框下方给出温和防 404 提醒。
+ */
+export function shouldWarnMissingOpenAiV1Path(
+  protocol: ChannelProtocol,
+  rawBaseUrl: string,
+): boolean {
+  if (protocol !== "openai") return false;
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed || trimmed.startsWith("mock://")) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.pathname === "" || parsed.pathname === "/";
+  } catch {
+    return false;
+  }
 }

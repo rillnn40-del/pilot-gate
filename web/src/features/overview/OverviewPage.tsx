@@ -166,7 +166,7 @@ export function OverviewPage() {
             </div>
 
             <p className="relative max-w-md text-sm text-muted-foreground">
-              采用纳美元定点整数向上取整计费，准入实时核验余额大于零，流结束后单写事务原子扣减。
+              按实际 Token 用量精确计费，请求前实时核验可用余额，响应完成后即时扣减并更新账本。
             </p>
 
             <div className="relative flex flex-col gap-2">
@@ -279,7 +279,7 @@ export function OverviewPage() {
           <Panel
             eyebrow="DATA PLANE"
             title="OpenAI SDK 兼容端点"
-            description="下游应用将 Base URL 指向此地址并传入 sk-pilot 子密钥即可零改动接入。"
+            description="下游应用、Codex CLI 或 Claude Code 配置此网关地址与 sk-pilot 子密钥即可直接接入。"
             bodyClassName="gap-4"
           >
             <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3.5 py-2.5">

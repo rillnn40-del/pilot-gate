@@ -7,8 +7,8 @@ import type {
 } from "@/shared/types";
 
 export type VoucherKind = "redemption" | "invite";
-export type VoucherStatusFilter = "all" | "unused" | "used";
-export type VoucherLifecycleState = "unused" | "used" | "expired";
+export type VoucherStatusFilter = "all" | "unused" | "used" | "revoked";
+export type VoucherLifecycleState = "unused" | "used" | "expired" | "revoked";
 export type TenantStatusFilter = "all" | UserStatus;
 
 export type ParsedUsdAdjustment =
@@ -129,6 +129,9 @@ export function resolveInviteLifecycle(
   if (item.usedBy !== null) {
     return "used";
   }
+  if (item.revokedAtMs !== null) {
+    return "revoked";
+  }
   if (item.expiresAtMs !== null && item.expiresAtMs <= calibratedNowMs) {
     return "expired";
   }
@@ -142,6 +145,9 @@ export function resolveRedemptionLifecycle(
   if (item.redeemedBy !== null) {
     return "used";
   }
+  if (item.revokedAtMs !== null) {
+    return "revoked";
+  }
   if (item.expiresAtMs !== null && item.expiresAtMs <= calibratedNowMs) {
     return "expired";
   }
@@ -154,8 +160,9 @@ export function matchesVoucherStatusFilter(
 ): boolean {
   if (filter === "all") return true;
   if (filter === "used") return state === "used";
-  // "unused" 标签展示尚未被核销的券码（含可用及已过期未核销），便于管理员统一盘点未消费库存
-  return state !== "used";
+  if (filter === "revoked") return state === "revoked";
+  // "unused" 标签展示尚未被核销且未作废的券码（含可用及已过期未核销）
+  return state === "unused" || state === "expired";
 }
 
 /**
@@ -180,4 +187,70 @@ export function filterTenants(
       user.id.toLowerCase().includes(needle)
     );
   });
+}
+
+export interface PaginatedSlice<T> {
+  slice: T[];
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  showPagination: boolean;
+}
+
+export function paginateItems<T>(
+  items: readonly T[],
+  requestedPage: number,
+  pageSize = 20,
+): PaginatedSlice<T> {
+  const safeSize = Math.max(1, Math.trunc(pageSize));
+  const totalItems = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / safeSize));
+  const safePage = Number.isFinite(requestedPage)
+    ? Math.min(totalPages, Math.max(1, Math.trunc(requestedPage)))
+    : 1;
+  const start = (safePage - 1) * safeSize;
+  return {
+    slice: items.slice(start, start + safeSize),
+    page: safePage,
+    totalPages,
+    totalItems,
+    showPagination: totalItems > safeSize,
+  };
+}
+
+/**
+ * 生成包含大小写字母、数字与安全符号的随机强口令（默认 16 位）。
+ */
+export function generateStrongPassword(length = 16): string {
+  const safeLen = Math.min(64, Math.max(12, Math.trunc(length)));
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghijkmnopqrstuvwxyz";
+  const digits = "23456789";
+  const symbols = "#!@$%-_";
+  const all = `${upper}${lower}${digits}${symbols}`;
+
+  const randomBytes = new Uint32Array(safeLen + 4);
+  globalThis.crypto.getRandomValues(randomBytes);
+
+  const chars: string[] = [
+    upper[(randomBytes[0] ?? 0) % upper.length] ?? "A",
+    lower[(randomBytes[1] ?? 0) % lower.length] ?? "a",
+    digits[(randomBytes[2] ?? 0) % digits.length] ?? "2",
+    symbols[(randomBytes[3] ?? 0) % symbols.length] ?? "#",
+  ];
+
+  for (let i = 4; i < safeLen; i += 1) {
+    const pick = all[(randomBytes[i] ?? 0) % all.length] ?? "x";
+    chars.push(pick);
+  }
+
+  // Fisher-Yates 洗牌消除前 4 位固定字符类位置特征
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = (randomBytes[(i + 4) % randomBytes.length] ?? 0) % (i + 1);
+    const tmp = chars[i] ?? "";
+    chars[i] = chars[j] ?? "";
+    chars[j] = tmp;
+  }
+
+  return chars.join("");
 }

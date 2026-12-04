@@ -145,7 +145,7 @@ function PricingWorkspace() {
         <Panel
           eyebrow="MODEL PRICING CATALOG"
           title="逻辑模型定价目录"
-          description="维护 /v1/models 暴露的模型清单与每百万输入/输出 Token 定点纳美元单价。"
+          description="维护 /v1/models 暴露的模型清单与每百万输入、缓存命中及输出 Token 单价。"
           action={
             <Button variant="cta" size="sm" onClick={openCreateDialog}>
               <PlusIcon className="size-4" />
@@ -257,7 +257,7 @@ function PricingWorkspace() {
             <div className="space-y-1">
               <h2 className="text-base font-semibold text-foreground">定价目录为空</h2>
               <p className="max-w-md text-xs text-muted-foreground">
-                点击右上角「新增模型定价」登记首个逻辑模型与每百万 Token 纳美元费率。
+                点击右上角「新增模型定价」登记首个逻辑模型与每百万 Token 计费单价。
               </p>
             </div>
           </Panel>

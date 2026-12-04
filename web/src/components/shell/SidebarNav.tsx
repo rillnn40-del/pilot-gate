@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { BlocksIcon, LogOutIcon } from "lucide-react";
+import { BlocksIcon, KeyRoundIcon, LogOutIcon } from "lucide-react";
 
 import { LogoTile } from "@/components/motifs/Logo";
 import { Avatar } from "@/components/ui/avatar";
@@ -18,6 +18,7 @@ export interface SidebarNavProps {
   adminBasePath: string;
   isLoggingOut: boolean;
   onLogout: () => void;
+  onOpenChangePassword?: () => void;
   /** 移动端抽屉内点击导航后自动收起抽屉。 */
   onNavigate?: () => void;
   /**
@@ -114,6 +115,7 @@ export function SidebarNav({
   adminBasePath,
   isLoggingOut,
   onLogout,
+  onOpenChangePassword,
   onNavigate,
   allowPing = true,
   className,
@@ -135,7 +137,7 @@ export function SidebarNav({
             PILOT GATE
           </span>
           <span className="truncate text-xs text-muted-foreground">
-            OpenAI 兼容多租户网关
+            多协议 LLM 网关
           </span>
         </div>
       </div>
@@ -238,14 +240,26 @@ export function SidebarNav({
             </div>
             <span className="truncate text-xs text-muted-foreground">{session.email}</span>
           </div>
-          <IconAction
-            label="退出登录"
-            reasonWhenDisabled="正在退出当前会话"
-            disabled={isLoggingOut}
-            onClick={onLogout}
-          >
-            <LogOutIcon className="size-4" />
-          </IconAction>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onOpenChangePassword && (
+              <IconAction
+                label="修改登录密码"
+                reasonWhenDisabled="正在退出当前会话"
+                disabled={isLoggingOut}
+                onClick={onOpenChangePassword}
+              >
+                <KeyRoundIcon className="size-4" />
+              </IconAction>
+            )}
+            <IconAction
+              label="退出登录"
+              reasonWhenDisabled="正在退出当前会话"
+              disabled={isLoggingOut}
+              onClick={onLogout}
+            >
+              <LogOutIcon className="size-4" />
+            </IconAction>
+          </div>
         </div>
       </div>
     </div>

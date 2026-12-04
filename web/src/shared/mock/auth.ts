@@ -2,7 +2,12 @@
  * 认证与首屏合一 Mock 路由（Slice 1：bootstrap / login / register / logout）。
  */
 
-import type { LoginRequest, MockScenario, RegisterRequest } from "../types.ts";
+import type {
+  ChangePasswordRequest,
+  LoginRequest,
+  MockScenario,
+  RegisterRequest,
+} from "../types.ts";
 import {
   type AuthenticatedContext,
   buildBootstrapPayload,
@@ -91,10 +96,14 @@ export function handlePublicAuthRoutes(
       });
     }
 
-    const invite = store.inviteCodes.find((ic) => ic.code === code);
-    if (!invite || (invite.expiresAtMs !== null && invite.expiresAtMs <= now)) {
-      return store.errorResponse(400, "CODE_INVALID", "邀请码无效或已过期", {
-        fields: { inviteCode: "邀请码无效或已过期" },
+    const invite = store.inviteCodes.find((ic) => ic.code === code.toUpperCase() || ic.code === code);
+    if (
+      !invite ||
+      invite.revokedAtMs !== null ||
+      (invite.expiresAtMs !== null && invite.expiresAtMs <= now)
+    ) {
+      return store.errorResponse(400, "CODE_INVALID", "邀请码无效、已过期或已作废", {
+        fields: { inviteCode: "邀请码无效、已过期或已作废" },
       });
     }
     if (invite.usedBy !== null) {
@@ -150,6 +159,49 @@ export function handleProtectedAuthRoutes(
       store.sessions.delete(session.token);
     }
     return empty204({ "set-cookie": store.clearSessionCookie() });
+  }
+
+  if (subPath === "/auth/password" && method === "POST") {
+    const payload = parseJsonBody<ChangePasswordRequest>(ctx.body);
+    const currentPassword = payload?.currentPassword ?? "";
+    const newPassword = payload?.newPassword ?? "";
+    if (!currentPassword || !newPassword) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "请填写当前密码与新密码");
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "新密码长度需在 8 到 128 位之间", {
+        fields: { newPassword: "密码长度需在 8 到 128 位之间" },
+      });
+    }
+    const lowerNew = newPassword.toLowerCase();
+    if (
+      lowerNew === "password" ||
+      lowerNew === "12345678" ||
+      lowerNew === "123456789" ||
+      lowerNew === "admin123" ||
+      lowerNew === "qwerty123"
+    ) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "请勿使用过于简单的常见弱口令", {
+        fields: { newPassword: "请勿使用常见弱口令" },
+      });
+    }
+    if (newPassword === currentPassword) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "新密码不能与当前密码相同", {
+        fields: { newPassword: "新密码不能与当前密码相同" },
+      });
+    }
+    if (user.password !== currentPassword) {
+      return store.errorResponse(401, "INVALID_CREDENTIALS", "当前密码不正确");
+    }
+
+    user.password = newPassword;
+    user.updatedAtMs = now;
+    for (const [tok, s] of store.sessions.entries()) {
+      if (s.userId === user.id && tok !== session.token) {
+        store.sessions.delete(tok);
+      }
+    }
+    return jsonResponse(200, { serverNowMs: now });
   }
 
   return null;

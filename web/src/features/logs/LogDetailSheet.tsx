@@ -106,7 +106,7 @@ export function LogDetailSheet({ open, logSnapshot, onOpenChange }: LogDetailShe
                   网关零存储用户 Prompt 与补全正文
                 </span>
                 <span className="text-muted-foreground">
-                  Pilot Gate 严格执行隐私最小化契约，仅留存脱敏路由指标与定点纳美元结算流水。
+                  Pilot Gate 严格执行隐私最小化原则，仅留存脱敏路由指标与实时扣费流水。
                 </span>
               </div>
             </div>
@@ -186,7 +186,7 @@ export function LogDetailSheet({ open, logSnapshot, onOpenChange }: LogDetailShe
             {/* 延迟、Token 与纳美元结算 */}
             <section className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-medium text-muted-foreground">耗时与定点计费明细</h3>
+                <h3 className="text-xs font-medium text-muted-foreground">耗时与计费明细</h3>
                 {logSnapshot.isEstimatedUsage && (
                   <Badge variant="warn" dot>
                     本地估算 Token

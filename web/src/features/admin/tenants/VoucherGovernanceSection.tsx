@@ -1,5 +1,8 @@
 import {
+  BanIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CopyIcon,
   SparklesIcon,
@@ -35,6 +38,7 @@ import {
   computeBatchTotalNanoUsd,
   formatBatchCodesClipboardText,
   matchesVoucherStatusFilter,
+  paginateItems,
   parseOptionalExpiresInDays,
   parsePositiveUsdFaceValue,
   resolveInviteLifecycle,
@@ -46,6 +50,7 @@ import {
 import {
   useIssueInviteCodesMutation,
   useIssueRedemptionCodesMutation,
+  useRevokeVoucherCode,
 } from "./useAdminTenants";
 
 export interface VoucherGovernanceSectionProps {
@@ -73,6 +78,13 @@ function renderLifecycleBadge(state: VoucherLifecycleState) {
     return (
       <Badge variant="neutral" dot>
         已核销
+      </Badge>
+    );
+  }
+  if (state === "revoked") {
+    return (
+      <Badge variant="err" dot>
+        已作废
       </Badge>
     );
   }
@@ -110,6 +122,9 @@ export function VoucherGovernanceSection({
 
   const issueInvitesMutation = useIssueInviteCodesMutation();
   const issueRedemptionsMutation = useIssueRedemptionCodesMutation();
+  const { pendingCodes: pendingRevokeCodes, revokeInvite, revokeRedemption } =
+    useRevokeVoucherCode();
+  const [voucherPage, setVoucherPage] = useState(1);
 
   const countInputRef = useRef<NumericDraftHandle>(null);
   const [count, setCount] = useState<number>(5);
@@ -256,18 +271,48 @@ export function VoucherGovernanceSection({
     }
   };
 
+  const handleRevoke = async (kind: VoucherKind, code: string) => {
+    try {
+      if (kind === "redemption") {
+        await revokeRedemption(code);
+        toast.success(`已作废兑换码 ${code}`);
+      } else {
+        await revokeInvite(code);
+        toast.success(`已作废邀请码 ${code}`);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? `${err.message} (${err.code})`
+          : "作废券码请求未完成，请稍后重试。";
+      toast.error("作废券码失败", { description: msg });
+    }
+  };
+
   const allRedemptions = redemptionCodes ?? [];
   const allInvites = inviteCodes ?? [];
 
-  const redemptionUnusedCount = allRedemptions.filter(
-    (item) => resolveRedemptionLifecycle(item, calibratedNowMs) !== "used",
+  const redemptionUnusedCount = allRedemptions.filter((item) => {
+    const s = resolveRedemptionLifecycle(item, calibratedNowMs);
+    return s === "unused" || s === "expired";
+  }).length;
+  const redemptionUsedCount = allRedemptions.filter(
+    (item) => resolveRedemptionLifecycle(item, calibratedNowMs) === "used",
   ).length;
-  const redemptionUsedCount = allRedemptions.length - redemptionUnusedCount;
+  const redemptionRevokedCount = allRedemptions.filter(
+    (item) => resolveRedemptionLifecycle(item, calibratedNowMs) === "revoked",
+  ).length;
 
-  const inviteUnusedCount = allInvites.filter(
-    (item) => resolveInviteLifecycle(item, calibratedNowMs) !== "used",
+  const inviteUnusedCount = allInvites.filter((item) => {
+    const s = resolveInviteLifecycle(item, calibratedNowMs);
+    return s === "unused" || s === "expired";
+  }).length;
+  const inviteUsedCount = allInvites.filter(
+    (item) => resolveInviteLifecycle(item, calibratedNowMs) === "used",
   ).length;
-  const inviteUsedCount = allInvites.length - inviteUnusedCount;
+  const inviteRevokedCount = allInvites.filter(
+    (item) => resolveInviteLifecycle(item, calibratedNowMs) === "revoked",
+  ).length;
 
   const filteredRedemptions = allRedemptions.filter((item) =>
     matchesVoucherStatusFilter(resolveRedemptionLifecycle(item, calibratedNowMs), voucherStatusFilter),
@@ -276,10 +321,16 @@ export function VoucherGovernanceSection({
     matchesVoucherStatusFilter(resolveInviteLifecycle(item, calibratedNowMs), voucherStatusFilter),
   );
 
+  const pagedRedemptions = paginateItems(filteredRedemptions, voucherPage, 20);
+  const pagedInvites = paginateItems(filteredInvites, voucherPage, 20);
+  const activePaged = voucherKind === "redemption" ? pagedRedemptions : pagedInvites;
+
   const activeTotalCount = voucherKind === "redemption" ? allRedemptions.length : allInvites.length;
   const activeUnusedCount =
     voucherKind === "redemption" ? redemptionUnusedCount : inviteUnusedCount;
   const activeUsedCount = voucherKind === "redemption" ? redemptionUsedCount : inviteUsedCount;
+  const activeRevokedCount =
+    voucherKind === "redemption" ? redemptionRevokedCount : inviteRevokedCount;
   const activeFilteredCount =
     voucherKind === "redemption" ? filteredRedemptions.length : filteredInvites.length;
 
@@ -525,7 +576,13 @@ export function VoucherGovernanceSection({
               size="sm"
               value={voucherStatusFilter}
               onValueChange={(val) => {
-                if (val === "all" || val === "unused" || val === "used") {
+                if (
+                  val === "all" ||
+                  val === "unused" ||
+                  val === "used" ||
+                  val === "revoked"
+                ) {
+                  setVoucherPage(1);
                   onVoucherStatusFilterChange(val);
                 }
               }}
@@ -539,6 +596,9 @@ export function VoucherGovernanceSection({
               </ToggleGroupItem>
               <ToggleGroupItem value="used" count={activeUsedCount}>
                 已核销
+              </ToggleGroupItem>
+              <ToggleGroupItem value="revoked" count={activeRevokedCount}>
+                已作废
               </ToggleGroupItem>
             </ToggleGroup>
 
@@ -600,15 +660,19 @@ export function VoucherGovernanceSection({
                   <th scope="col" className="px-4 py-2.5 font-medium">
                     核销归属 / 有效期
                   </th>
-                  <th scope="col" className="py-2.5 pr-3 pl-4 font-medium">
+                  <th scope="col" className="px-4 py-2.5 font-medium">
                     签发时间
+                  </th>
+                  <th scope="col" className="py-2.5 pr-3 pl-4 text-right font-medium">
+                    操作
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {filteredRedemptions.map((item) => {
+                {pagedRedemptions.slice.map((item) => {
                   const lifecycle = resolveRedemptionLifecycle(item, calibratedNowMs);
                   const isCopied = copiedSingleCode === item.code;
+                  const isRevoking = pendingRevokeCodes.has(`redemption:${item.code}`);
                   const redeemerDisplay = item.redeemedBy
                     ? (userEmailById.get(item.redeemedBy) ?? item.redeemedBy)
                     : null;
@@ -663,13 +727,30 @@ export function VoucherGovernanceSection({
                           <span className="text-xs text-muted-foreground">长期有效</span>
                         )}
                       </td>
-                      <td className="py-3 pr-3 pl-4 whitespace-nowrap">
+                      <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-mono text-xs tabular-nums text-ink-2">
                           {formatTimestamp(item.createdAtMs, serverNowMs)}
                         </div>
                         <div className="text-xs tabular-nums text-muted-foreground">
                           {formatRelativeAge(item.createdAtMs, coarseNowMs)}
                         </div>
+                      </td>
+                      <td className="py-3 pr-3 pl-4 text-right whitespace-nowrap">
+                        {lifecycle === "unused" ? (
+                          <Button
+                            type="button"
+                            variant="destructive-soft"
+                            size="xs"
+                            loading={isRevoking}
+                            aria-label={`作废兑换码 ${item.code}`}
+                            onClick={() => void handleRevoke("redemption", item.code)}
+                          >
+                            <BanIcon className="size-3" />
+                            <span>{isRevoking ? "作废中…" : "作废"}</span>
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -679,7 +760,7 @@ export function VoucherGovernanceSection({
           </div>
         ) : (
           <div className="max-h-[28rem] overflow-auto rounded-lg">
-            <table className="w-full min-w-[42rem] border-collapse text-left text-sm">
+            <table className="w-full min-w-[44rem] border-collapse text-left text-sm">
               <thead className="sticky top-0 z-10 bg-card text-xs font-medium text-muted-foreground shadow-[inset_0_-1px_0_var(--border)]">
                 <tr>
                   <th scope="col" className="py-2.5 pr-4 pl-3 font-medium">
@@ -694,15 +775,19 @@ export function VoucherGovernanceSection({
                   <th scope="col" className="px-4 py-2.5 font-medium">
                     开户使用者 / 有效期
                   </th>
-                  <th scope="col" className="py-2.5 pr-3 pl-4 font-medium">
+                  <th scope="col" className="px-4 py-2.5 font-medium">
                     签发时间
+                  </th>
+                  <th scope="col" className="py-2.5 pr-3 pl-4 text-right font-medium">
+                    操作
                   </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {filteredInvites.map((item) => {
+                {pagedInvites.slice.map((item) => {
                   const lifecycle = resolveInviteLifecycle(item, calibratedNowMs);
                   const isCopied = copiedSingleCode === item.code;
+                  const isRevoking = pendingRevokeCodes.has(`invite:${item.code}`);
                   const usedByDisplay = item.usedBy
                     ? (userEmailById.get(item.usedBy) ?? item.usedBy)
                     : null;
@@ -754,7 +839,7 @@ export function VoucherGovernanceSection({
                           <span className="text-xs text-muted-foreground">长期有效</span>
                         )}
                       </td>
-                      <td className="py-3 pr-3 pl-4 whitespace-nowrap">
+                      <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-mono text-xs tabular-nums text-ink-2">
                           {formatTimestamp(item.createdAtMs, serverNowMs)}
                         </div>
@@ -762,11 +847,62 @@ export function VoucherGovernanceSection({
                           {formatRelativeAge(item.createdAtMs, coarseNowMs)}
                         </div>
                       </td>
+                      <td className="py-3 pr-3 pl-4 text-right whitespace-nowrap">
+                        {lifecycle === "unused" ? (
+                          <Button
+                            type="button"
+                            variant="destructive-soft"
+                            size="xs"
+                            loading={isRevoking}
+                            aria-label={`作废邀请码 ${item.code}`}
+                            onClick={() => void handleRevoke("invite", item.code)}
+                          >
+                            <BanIcon className="size-3" />
+                            <span>{isRevoking ? "作废中…" : "作废"}</span>
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activePaged.showPagination && (
+          <div
+            data-testid="vouchers-pagination"
+            className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground"
+          >
+            <span className="font-mono tabular-nums">
+              第 {formatInteger(activePaged.page)} / {formatInteger(activePaged.totalPages)} 页 · 共{" "}
+              {formatInteger(activePaged.totalItems)} 张
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={activePaged.page <= 1}
+                onClick={() => setVoucherPage(activePaged.page - 1)}
+              >
+                <ChevronLeftIcon className="size-3" />
+                <span>上一页</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={activePaged.page >= activePaged.totalPages}
+                onClick={() => setVoucherPage(activePaged.page + 1)}
+              >
+                <span>下一页</span>
+                <ChevronRightIcon className="size-3" />
+              </Button>
+            </div>
           </div>
         )}
       </Panel>

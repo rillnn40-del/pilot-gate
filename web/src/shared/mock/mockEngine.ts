@@ -82,10 +82,11 @@ export function createMockEngine(options?: MockEngineOptions): MockEngine {
       return jsonResponse(200, { status: "reset", scenario: store.activeScenario, serverNowMs: now });
     }
 
-    // 3. 数据面 /v1/models
+    // 3. 数据面 /v1/models（支持 Bearer 与 x-api-key 双鉴权头）
     if (pathname === "/v1/models" && method === "GET") {
       const auth = headers["authorization"] ?? "";
-      if (!auth.startsWith("Bearer sk-pilot-")) {
+      const xApiKey = headers["x-api-key"]?.trim() ?? "";
+      if (!auth.startsWith("Bearer sk-pilot-") && !xApiKey.startsWith("sk-pilot-")) {
         return jsonResponse(401, {
           error: { message: "Invalid API key", type: "invalid_request_error", code: "invalid_api_key" },
         });

@@ -12,6 +12,10 @@ import type {
   CreateRedemptionsRequest,
   InviteCodeDto,
   RedemptionCodeDto,
+  ResetTenantPasswordRequest,
+  ResetTenantPasswordResponse,
+  RevokeInviteResponse,
+  RevokeRedemptionResponse,
   UpdateUserStatusRequest,
   UserStatus,
 } from "@/shared/types";
@@ -139,6 +143,30 @@ export function issueRedemptionCodesApi(
   return apiRequest<{ serverNowMs: number; codes: RedemptionCodeDto[] }>(
     "/admin/codes/redemptions",
     { method: "POST", body: payload },
+  );
+}
+
+export function resetTenantPasswordApi(
+  userId: string,
+  payload: ResetTenantPasswordRequest,
+): Promise<ResetTenantPasswordResponse> {
+  return apiRequest<ResetTenantPasswordResponse>(
+    `/admin/tenants/users/${encodeURIComponent(userId)}/reset-password`,
+    { method: "POST", body: payload },
+  );
+}
+
+export function revokeInviteCodeApi(code: string): Promise<RevokeInviteResponse> {
+  return apiRequest<RevokeInviteResponse>(
+    `/admin/codes/invites/${encodeURIComponent(code)}/revoke`,
+    { method: "POST" },
+  );
+}
+
+export function revokeRedemptionCodeApi(code: string): Promise<RevokeRedemptionResponse> {
+  return apiRequest<RevokeRedemptionResponse>(
+    `/admin/codes/redemptions/${encodeURIComponent(code)}/revoke`,
+    { method: "POST" },
   );
 }
 
@@ -337,4 +365,79 @@ export function useIssueRedemptionCodesMutation() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminTenants });
     },
   });
+}
+
+export function useResetTenantPasswordMutation() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (params: { userId: string; newPassword: string }) =>
+      resetTenantPasswordApi(params.userId, { newPassword: params.newPassword }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminTenants });
+    },
+  });
+}
+
+export function useRevokeVoucherCode() {
+  const queryClient = useQueryClient();
+  const [pendingCodes, setPendingCodes] = useState<ReadonlySet<string>>(() => new Set());
+
+  const revokeInvite = useCallback(
+    async (code: string): Promise<InviteCodeDto> => {
+      setPendingCodes((prev) => new Set(prev).add(`invite:${code}`));
+      try {
+        const res = await revokeInviteCodeApi(code);
+        queryClient.setQueryData<AdminTenantsResponse>(queryKeys.adminTenants, (curr) =>
+          curr
+            ? {
+                ...curr,
+                serverNowMs: res.serverNowMs,
+                inviteCodes: curr.inviteCodes.map((c) => (c.code === res.code.code ? res.code : c)),
+              }
+            : curr,
+        );
+        void queryClient.invalidateQueries({ queryKey: queryKeys.adminTenants });
+        return res.code;
+      } finally {
+        setPendingCodes((prev) => {
+          const next = new Set(prev);
+          next.delete(`invite:${code}`);
+          return next;
+        });
+      }
+    },
+    [queryClient],
+  );
+
+  const revokeRedemption = useCallback(
+    async (code: string): Promise<RedemptionCodeDto> => {
+      setPendingCodes((prev) => new Set(prev).add(`redemption:${code}`));
+      try {
+        const res = await revokeRedemptionCodeApi(code);
+        queryClient.setQueryData<AdminTenantsResponse>(queryKeys.adminTenants, (curr) =>
+          curr
+            ? {
+                ...curr,
+                serverNowMs: res.serverNowMs,
+                redemptionCodes: curr.redemptionCodes.map((c) =>
+                  c.code === res.code.code ? res.code : c,
+                ),
+              }
+            : curr,
+        );
+        void queryClient.invalidateQueries({ queryKey: queryKeys.adminTenants });
+        return res.code;
+      } finally {
+        setPendingCodes((prev) => {
+          const next = new Set(prev);
+          next.delete(`redemption:${code}`);
+          return next;
+        });
+      }
+    },
+    [queryClient],
+  );
+
+  return { pendingCodes, revokeInvite, revokeRedemption };
 }

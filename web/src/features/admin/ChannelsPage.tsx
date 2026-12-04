@@ -120,7 +120,7 @@ function ChannelsWorkspace() {
         <Panel
           eyebrow="UPSTREAM CHANNELS & KEY POOL"
           title="上游渠道与加密号池治理"
-          description="按优先级（P1 主力 / P2 备选）与同级权重编排多上游端点、模型别名映射及 AES-256-GCM 密文号池。"
+          description="按优先级与权重编排 OpenAI 兼容及 Anthropic 原生上游端点、模型别名映射与加密号池。"
           action={
             <Button variant="cta" size="sm" onClick={() => setCreateDialogOpen(true)}>
               <PlusIcon className="size-4" />
@@ -294,6 +294,12 @@ function ChannelsWorkspace() {
                             <Badge variant={channel.priority === 1 ? "solid" : "outline"} pixel>
                               {formatPriorityCode(channel.priority)}
                             </Badge>
+                            <Badge variant="outline">
+                              {channel.upstreamProtocol === "anthropic" ? "Anthropic" : "OpenAI"}
+                            </Badge>
+                            {!channel.useOutboundProxy && (
+                              <Badge variant="neutral">直连</Badge>
+                            )}
                             <Badge variant="neutral">权重 {formatInteger(channel.weight)}</Badge>
                             <Badge variant={healthBadgeVariant} dot>
                               {health.healthRatioLabel}

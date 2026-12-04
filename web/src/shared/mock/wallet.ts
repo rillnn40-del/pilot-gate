@@ -13,6 +13,7 @@ import type {
   RedeemRequest,
   RedeemResponse,
   RedemptionCodeDto,
+  ResetTenantPasswordRequest,
   UpdateUserStatusRequest,
   WalletBucketDto,
   WalletOverviewResponse,
@@ -23,6 +24,7 @@ import {
   type MockHttpResponse,
   type MockStore,
   parseJsonBody,
+  safeDecodeSegment,
 } from "./state.ts";
 
 function toAdminUserDto(store: MockStore, u: MockStore["users"][number]): AdminUserDto {
@@ -93,10 +95,16 @@ export function handleWalletAndTenantRoutes(
       });
     }
 
-    const found = store.redemptionCodes.find((rc) => rc.code === codeStr);
-    if (!found || (found.expiresAtMs !== null && found.expiresAtMs <= now)) {
-      return store.errorResponse(400, "CODE_INVALID", "兑换码不存在或已过期", {
-        fields: { code: "兑换码无效或已过期" },
+    const found = store.redemptionCodes.find(
+      (rc) => rc.code === codeStr.toUpperCase() || rc.code === codeStr,
+    );
+    if (
+      !found ||
+      found.revokedAtMs !== null ||
+      (found.expiresAtMs !== null && found.expiresAtMs <= now)
+    ) {
+      return store.errorResponse(400, "CODE_INVALID", "兑换码不存在、已过期或已作废", {
+        fields: { code: "兑换码无效、已过期或已作废" },
       });
     }
     if (found.redeemedBy !== null) {
@@ -129,13 +137,88 @@ export function handleWalletAndTenantRoutes(
   }
 
   if (subPath === "/admin/tenants" && method === "GET") {
+    const rawLimit = Number.parseInt(ctx.urlObj.searchParams.get("limit") ?? "200", 10);
+    const limit = Math.min(500, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 200));
+
+    const sortedUsers = [...store.users]
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, limit)
+      .map((u) => toAdminUserDto(store, u));
+    const sortedInvites = [...store.inviteCodes]
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, limit);
+    const sortedRedemptions = [...store.redemptionCodes]
+      .sort((a, b) => b.createdAtMs - a.createdAtMs)
+      .slice(0, limit);
+
+    const unredeemedTotalNanoUsd = Number(
+      store.redemptionCodes
+        .filter(
+          (c) =>
+            c.redeemedBy === null &&
+            c.revokedAtMs === null &&
+            (c.expiresAtMs === null || c.expiresAtMs > now),
+        )
+        .reduce((acc, c) => acc + BigInt(Math.trunc(c.amountNanoUsd)), 0n),
+    );
+
     const res: AdminTenantsResponse = {
       serverNowMs: now,
-      users: store.users.map((u) => toAdminUserDto(store, u)),
-      inviteCodes: [...store.inviteCodes],
-      redemptionCodes: [...store.redemptionCodes],
+      users: sortedUsers,
+      inviteCodes: sortedInvites,
+      redemptionCodes: sortedRedemptions,
+      summary: {
+        totalUsers: store.users.length,
+        activeUsers: store.users.filter((u) => u.status === "active").length,
+        totalInvites: store.inviteCodes.length,
+        unusedInvites: store.inviteCodes.filter(
+          (c) =>
+            c.usedBy === null &&
+            c.revokedAtMs === null &&
+            (c.expiresAtMs === null || c.expiresAtMs > now),
+        ).length,
+        totalRedemptions: store.redemptionCodes.length,
+        unredeemedTotalNanoUsd,
+      },
     };
     return jsonResponse(200, res);
+  }
+
+  const resetPwMatch = /^\/admin\/tenants\/users\/([^/]+)\/reset-password$/.exec(subPath);
+  if (resetPwMatch && method === "POST") {
+    const targetId = safeDecodeSegment(resetPwMatch[1] ?? "") ?? "";
+    if (targetId === user.id) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "请使用左下角个人改密入口修改当前管理员密码");
+    }
+    const targetUser = store.users.find((u) => u.id === targetId);
+    if (!targetUser) return store.errorResponse(404, "NOT_FOUND", "目标用户不存在");
+
+    const payload = parseJsonBody<ResetTenantPasswordRequest>(body);
+    const nextPassword = payload?.newPassword ?? "";
+    if (nextPassword.length < 8 || nextPassword.length > 128) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "新密码长度需在 8 到 128 位之间", {
+        fields: { newPassword: "密码长度需在 8 到 128 位之间" },
+      });
+    }
+    const lowerNew = nextPassword.toLowerCase();
+    if (
+      lowerNew === "password" ||
+      lowerNew === "12345678" ||
+      lowerNew === "123456789" ||
+      lowerNew === "admin123" ||
+      lowerNew === "qwerty123"
+    ) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "请勿使用过于简单的常见弱口令", {
+        fields: { newPassword: "请勿使用常见弱口令" },
+      });
+    }
+
+    targetUser.password = nextPassword;
+    targetUser.updatedAtMs = now;
+    for (const [tok, s] of store.sessions.entries()) {
+      if (s.userId === targetUser.id) store.sessions.delete(tok);
+    }
+    return jsonResponse(200, { serverNowMs: now });
   }
 
   const adjustMatch = /^\/admin\/tenants\/users\/([^/]+)\/adjust-balance$/.exec(subPath);
@@ -202,6 +285,7 @@ export function handleWalletAndTenantRoutes(
         createdBy: user.id,
         usedBy: null,
         usedAtMs: null,
+        revokedAtMs: null,
         expiresAtMs,
         createdAtMs: now,
       };
@@ -230,6 +314,7 @@ export function handleWalletAndTenantRoutes(
         createdBy: user.id,
         redeemedBy: null,
         redeemedAtMs: null,
+        revokedAtMs: null,
         expiresAtMs,
         createdAtMs: now,
       };
@@ -237,6 +322,36 @@ export function handleWalletAndTenantRoutes(
       return item;
     });
     return jsonResponse(201, { serverNowMs: now, codes: created });
+  }
+
+  const revokeInviteMatch = /^\/admin\/codes\/invites\/([^/]+)\/revoke$/.exec(subPath);
+  if (revokeInviteMatch && method === "POST") {
+    const rawCode = safeDecodeSegment(revokeInviteMatch[1] ?? "");
+    const normalized = rawCode?.trim().toUpperCase() ?? "";
+    const found = store.inviteCodes.find((c) => c.code.toUpperCase() === normalized);
+    if (!found) return store.errorResponse(404, "NOT_FOUND", "邀请码不存在");
+    if (found.usedBy !== null) {
+      return store.errorResponse(409, "CONFLICT_ALREADY_USED", "已核销的邀请码不可作废");
+    }
+    if (found.revokedAtMs === null) {
+      found.revokedAtMs = now;
+    }
+    return jsonResponse(200, { serverNowMs: now, code: found });
+  }
+
+  const revokeRedemptionMatch = /^\/admin\/codes\/redemptions\/([^/]+)\/revoke$/.exec(subPath);
+  if (revokeRedemptionMatch && method === "POST") {
+    const rawCode = safeDecodeSegment(revokeRedemptionMatch[1] ?? "");
+    const normalized = rawCode?.trim().toUpperCase() ?? "";
+    const found = store.redemptionCodes.find((c) => c.code.toUpperCase() === normalized);
+    if (!found) return store.errorResponse(404, "NOT_FOUND", "兑换码不存在");
+    if (found.redeemedBy !== null) {
+      return store.errorResponse(409, "CONFLICT_ALREADY_USED", "已核销的兑换码不可作废");
+    }
+    if (found.revokedAtMs === null) {
+      found.revokedAtMs = now;
+    }
+    return jsonResponse(200, { serverNowMs: now, code: found });
   }
 
   return null;

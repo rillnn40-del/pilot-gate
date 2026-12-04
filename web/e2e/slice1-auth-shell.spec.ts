@@ -179,7 +179,7 @@ test.describe("Slice 1 Auth & AppShell — 登录/邀请码开户、常驻壳层
     await page.keyboard.press("Enter");
 
     await expect(page.getByText("管控面后台同步暂不可达")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "1Hz 实时流量监控大盘" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "实时流量监控大盘" })).toBeVisible();
     await expect(page.locator("[data-skeleton]")).toHaveCount(0);
 
     // 验证会话过期 (401 SESSION_EXPIRED)：重新打开命令面板并触发后台同步 -> 强制关闭浮层并切回登录页

@@ -21,11 +21,12 @@ import {
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ApiClientError } from "@/shared/api";
 import { queryKeys } from "@/shared/queryKeys";
-import type { ChannelDto, ListChannelsResponse } from "@/shared/types";
+import type { ChannelDto, ChannelProtocol, ListChannelsResponse } from "@/shared/types";
 
-import { parseModelMapText } from "./model";
+import { parseModelMapText, shouldWarnMissingOpenAiV1Path } from "./model";
 import { createAdminChannel, formatApiErrorMessage } from "./queries";
 
 export interface CreateChannelDialogProps {
@@ -37,6 +38,8 @@ export interface CreateChannelDialogProps {
 interface CreateDraftState {
   name: string;
   baseUrl: string;
+  upstreamProtocol: ChannelProtocol;
+  useOutboundProxy: boolean;
   priority: number;
   weight: number;
   timeoutMs: number;
@@ -49,6 +52,8 @@ interface CreateDraftState {
 const INITIAL_CREATE_DRAFT: CreateDraftState = {
   name: "",
   baseUrl: "",
+  upstreamProtocol: "openai",
+  useOutboundProxy: true,
   priority: 1,
   weight: 100,
   timeoutMs: 30_000,
@@ -145,6 +150,8 @@ export function CreateChannelDialog({
       const res = await createAdminChannel({
         name: trimmedName,
         baseUrl: trimmedBaseUrl,
+        upstreamProtocol: draft.upstreamProtocol,
+        useOutboundProxy: draft.useOutboundProxy,
         priority: committedPriority,
         weight: committedWeight,
         timeoutMs: committedTimeout,
@@ -200,7 +207,7 @@ export function CreateChannelDialog({
           <span className="eyebrow">NEW UPSTREAM CHANNEL</span>
           <DialogTitle>新建上游渠道</DialogTitle>
           <DialogDescription>
-            配置兼容 OpenAI 协议的上游服务端点、故障转移优先级与可选初始加密密钥。
+            配置 OpenAI 兼容或 Anthropic 原生上游服务端点、故障转移优先级与可选初始密钥。
           </DialogDescription>
         </DialogHeader>
 
@@ -238,6 +245,29 @@ export function CreateChannelDialog({
             </div>
 
             <div className="flex flex-col gap-1.5 sm:col-span-2">
+              <Label>接口协议</Label>
+              <ToggleGroup
+                type="single"
+                size="sm"
+                aria-label="接口协议"
+                value={draft.upstreamProtocol}
+                onValueChange={(val) => {
+                  if (val === "openai" || val === "anthropic") {
+                    setDraft((prev) => ({ ...prev, upstreamProtocol: val }));
+                  }
+                }}
+                className="w-full"
+              >
+                <ToggleGroupItem value="openai" disabled={isSubmitting} className="flex-1">
+                  OpenAI 兼容
+                </ToggleGroupItem>
+                <ToggleGroupItem value="anthropic" disabled={isSubmitting} className="flex-1">
+                  Anthropic 原生
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
+
+            <div className="flex flex-col gap-1.5 sm:col-span-2">
               <Label htmlFor="create-ch-baseurl">上游 Base URL</Label>
               <Input
                 id="create-ch-baseurl"
@@ -249,7 +279,11 @@ export function CreateChannelDialog({
                     setIsSsrfBlocked(false);
                   }
                 }}
-                placeholder="https://api.openai.com/v1"
+                placeholder={
+                  draft.upstreamProtocol === "anthropic"
+                    ? "https://api.anthropic.com"
+                    : "https://api.openai.com/v1"
+                }
                 spellCheck={false}
                 autoComplete="off"
                 className="font-mono"
@@ -272,9 +306,15 @@ export function CreateChannelDialog({
                       : baseUrlError}
                   </span>
                 </div>
+              ) : shouldWarnMissingOpenAiV1Path(draft.upstreamProtocol, draft.baseUrl) ? (
+                <span id="create-ch-baseurl-hint" className="text-xs font-medium text-warn">
+                  常见 OpenAI 兼容端点需带 /v1（如 https://api.openai.com/v1）
+                </span>
               ) : (
                 <span id="create-ch-baseurl-hint" className="text-xs text-muted-foreground">
-                  默认拦截回环、内网私有网段与云元数据地址 169.254.169.254（SSRF 防护）。
+                  {draft.upstreamProtocol === "anthropic"
+                    ? "官方填 https://api.anthropic.com（或已带 /v1 的中转地址），网关将智能防重复拼接。"
+                    : "默认拦截回环、内网私有网段与云元数据地址 169.254.169.254（SSRF 防护）。"}
                 </span>
               )}
             </div>
@@ -325,11 +365,30 @@ export function CreateChannelDialog({
 
             <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
               <div className="min-w-0">
+                <Label htmlFor="create-ch-outbound-proxy" className="text-foreground">
+                  遵循系统出站代理
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  进程配置 PILOT_OUTBOUND_PROXY 时走系统代理池；国内直连渠道可关闭此开关分流直连。
+                </p>
+              </div>
+              <Switch
+                id="create-ch-outbound-proxy"
+                checked={draft.useOutboundProxy}
+                onCheckedChange={(checked) =>
+                  setDraft((prev) => ({ ...prev, useOutboundProxy: checked }))
+                }
+                disabled={isSubmitting}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
+              <div className="min-w-0">
                 <Label htmlFor="create-ch-include-usage" className="text-foreground">
                   流式自动注入 include_usage
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  向流式请求补充 stream_options.include_usage 以获取精确 Token；严苛白名单旧上游可关闭并回退字节估算。
+                  仅作用于 OpenAI Chat Completions 流式请求（Responses 与 Anthropic 原生自动忽略）。
                 </p>
               </div>
               <Switch

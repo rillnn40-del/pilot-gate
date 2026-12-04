@@ -195,9 +195,9 @@ function PlaygroundWorkbenchInner() {
     <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
       {/* ==================== 左侧主工作台（L2 五段式 7 态范式） ==================== */}
       <Panel
-        eyebrow="SLICE 6 · STREAM PLAYGROUND"
-        title="7 态在线流式调试台"
-        description="复用同一套虚拟子密钥鉴权、故障切换与纳美元向上取整原子结算链路在线联调。"
+        eyebrow="PLAYGROUND"
+        title="在线流式调试台"
+        description="直接使用子 Key 在线验证模型连通性、流式响应与扣费明细，提示词与输出正文绝不落库。"
         errorHighlight={runState.phase === "error" || runState.phase === "interrupted"}
         action={
           /* ---------- 第一段：头部 7 态语义状态徽标 ---------- */
@@ -604,7 +604,7 @@ function PlaygroundWorkbenchInner() {
                   <TerminalIcon className="size-6 text-muted-foreground" aria-hidden="true" />
                   <p className="text-sm font-medium text-foreground">{badgeMeta.summary}</p>
                   <p className="max-w-md text-xs text-muted-foreground">
-                    实时统计首包延迟（TTFT）、每秒吞吐（TPS）、精确或兜底估算 Token 与纳美元实扣明细，调用正文绝不落库。
+                    实时统计首包延迟（TTFT）、每秒吞吐（TPS）、Token 用量与扣费明细，提示词与输出正文绝不落库。
                   </p>
                 </div>
               ) : runState.phase === "connecting" ? (

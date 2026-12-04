@@ -1,21 +1,21 @@
 # Pilot Gate (`pilot-gate`)
 
-**单二进制零外部依赖的轻量化 OpenAI 兼容 LLM 网关与多租户虚拟子 Key（`sk-pilot-...`）自服务平台。**
+**单二进制零外部依赖的轻量化多协议 LLM 网关（原生兼容 OpenAI 与 Anthropic）及多租户虚拟子 Key（`sk-pilot-...`）自服务平台。**
 
-Pilot Gate 将 OpenAI 兼容推理代理平面（`/v1/*`）与多租户/管理员控制台（默认 `/console`）内嵌进同一个纯静态 Rust 可执行文件与本地 SQLite 数据库中——**无需部署 Redis、PostgreSQL、Node.js 或独立静态文件服务器**，拷入单个二进制或启动单个容器即可运行。
+Pilot Gate 将多协议推理代理平面（`/v1/*`）与多租户/管理员控制台（默认 `/console`）内嵌进同一个纯静态 Rust 可执行文件与本地 SQLite 数据库中——**无需部署 Redis、PostgreSQL、Node.js 或独立静态文件服务器**，拷入单个二进制或启动单个容器即可运行，开箱即支持 **Claude Code**、**Codex CLI** 与标准 OpenAI / Anthropic 官方 SDK。
 
 ---
 
 ## 功能速览与设计边界
 
 ### 核心能力
-- **标准 OpenAI 数据面与高可用号池**：支持 `GET /v1/models`、`POST /v1/chat/completions`（流式 SSE / 非流式）与 `POST /v1/embeddings`。支持多上游渠道按「优先级分层 → 加权轮询 → 多 Key 号池轮转」选路，首包（TTFT）发出前遇 `429 / 5xx` 或连接超时自动跨 Key / 跨渠道切换并执行退避冷却。
-- **零浮点误差纳美元账本与缓存折扣**：金额全链路采用 `i64` 纳美元（`1 USD = 1,000,000,000 nano-USD`）与 `i128` 向上取整计费；自动识别 OpenAI / DeepSeek / 聚合网关的 Prompt Caching 缓存命中 Token 并按折扣单价拆分结算；对不返回流式 `usage` 的非标上游支持按渠道关闭 `include_usage` 注入并自动回退字节估算。
-- **多租户自服务与虚拟子 Key 治理**：凭一次性邀请码开户、凭面额兑换码充值；租户可自助签发多把 `sk-pilot-...` 子 Key（明文仅创建时展示一次，落库仅存 `SHA-256`），独立控制额度上限、每分钟请求数（RPM）、可用模型白名单与过期时间，内置在线流式调试台（Playground）。
-- **默认安全闭合（Fail-closed）**：上游真实 API Key 经 `AES-256-GCM` 加密落库且接口全程脱敏；数据面与管控面物理隔离（管控面强制每请求随机 Nonce CSP、`HttpOnly` Cookie 与双重 CSRF 校验）；出站连接内置防 DNS 重绑定的私网与云元数据（`169.254.169.254`）拦截。
+- **原生双协议数据面与高可用号池**：原生支持 OpenAI（`GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/embeddings`）与 Anthropic（`POST /v1/messages`、`POST /v1/messages/count_tokens`），同时兼容 `Authorization: Bearer` 与 `x-api-key` 双鉴权头。支持多上游渠道按协议隔离及「优先级分层 → 加权轮询 → 多 Key 号池轮转」选路，首包（TTFT）发出前遇 `429 / 5xx` 或连接超时自动跨 Key / 跨渠道切换，并对客户端请求错误（如 `400 / 413 / 422`）精细免罚防误伤健康号池。
+- **零浮点误差纳美元账本与双栈缓存折扣**：金额全链路采用 `i64` 纳美元（`1 USD = 1,000,000,000 nano-USD`）与 `i128` 向上取整计费；精确识别 OpenAI（含 `/v1/responses`）与 Anthropic Prompt Caching 缓存读写拆分计费，准入阶段结合预估输入成本与在途软水位守卫防止微额超支；优雅停机期间限时排空并落账在途流。
+- **多租户自服务、密码治理与虚拟子 Key**：凭一次性邀请码开户、凭面额兑换码充值（支持未核销券码一键作废、个人改密与管理员重置租户密码）；租户可自助签发多把 `sk-pilot-...` 子 Key（明文仅创建时展示一次，落库仅存 `SHA-256`），独立控制额度上限、每分钟请求数（RPM）、可用模型白名单与过期时间，内置支持双协议渠道的在线流式调试台（Playground）。
+- **默认安全闭合与受控出站代理**：上游真实 API Key 经 `AES-256-GCM` 加密落库且接口全程脱敏，支持渠道一键连通性探测与上游模型自动发现；数据面与管控面物理隔离（管控面强制每请求随机 Nonce CSP、`HttpOnly` Cookie 与双重 CSRF 校验）；支持进程级受控出站代理 `PILOT_OUTBOUND_PROXY`（HTTP / HTTPS / SOCKS5 / SOCKS5H）与按渠道直连分流开关，同时在连接层封死私网与云元数据（`169.254.169.254`）SSRF。
 
 ### 刻意不做（Non-Goals）
-1. **不做跨厂商有损协议互转**：专注标准 OpenAI 兼容协议转发，不内置 Anthropic `/v1/messages` 或 Gemini 原生格式的有损 AST 互转。
+1. **不做跨协议有损 AST 互转**：OpenAI `/v1/chat/completions`、`/v1/responses`、`/v1/embeddings` 与 Anthropic `/v1/messages`、`/v1/messages/count_tokens` 各自走同协议渠道原生无损透传计费，绝不魔改或强转异构工具调用/思考块 AST。
 2. **绝不落盘对话正文**：调用日志与 1Hz 实时流量监控仅记录耗时、TTFT、Token 数、扣费金额与状态码，Schema 层物理杜绝记录用户 Prompt 与模型回复内容。
 3. **不绑外部支付网关**：通过管理员批量签发一次性兑换码（`RDM-XXXX-XXXX`）或后台手动调额闭环，零第三方支付合规包袱。
 
@@ -164,9 +164,11 @@ server {
    生产模式默认开启 `PILOT_COOKIE_SECURE=true`，浏览器仅在 `https://` 或本机 `http://localhost` 下保存会话 Cookie。若在内网临时通过纯 HTTP IP（如 `http://192.168.1.10:8080/console/`）直连调试，需设 `PILOT_COOKIE_SECURE=false`。
 2. **连接本机或内网推理服务（Ollama / vLLM）被拦截？**
    网关默认拦截回环与私有网段防 SSRF。如需转发至内网推理节点，请显式开启 `PILOT_ALLOW_PRIVATE_UPSTREAM=true`（云元数据地址 `169.254.169.254` 仍永久封死）。
-3. **健康检查与平滑重启**：
-   探针地址为 `GET /healthz`（正常返回 `200 OK`；收到 `SIGTERM` 排空在途流期间立即返回 `503 Service Unavailable`，便于负载均衡摘流）。
-4. **SQLite 在线备份**：
+3. **国内/内网机器需通过代理访问海外官方 API，同时直连国内厂商（如 DeepSeek）？**
+   在进程启动环境变量中设置 `PILOT_OUTBOUND_PROXY=http://127.0.0.1:7890`（或 `socks5h://127.0.0.1:1080`），然后在控制台编辑国内渠道关闭「遵循系统出站代理」开关即可实现海外走代理、国内直连分流（为防后台 SSRF，代理地址仅限启动参数/环境变量配置）。
+4. **健康检查与平滑重启**：
+   探针地址为 `GET /healthz`（正常返回 `200 OK`；收到 `SIGTERM` 排空在途流期间立即返回 `503 Service Unavailable`，最多等待 `10s` 完成在途流断流落账后再关闭数据库连接）。
+5. **SQLite 在线备份**：
    数据库运行于 `WAL` 模式，切勿在写入期间仅复制单个 `.db` 文件而遗漏 `-wal` 日志。推荐使用在线快照命令：
    ```bash
    sqlite3 /var/lib/pilot-gate/pilot-gate.db "VACUUM INTO '/backup/pilot-gate-$(date +%F).db';"
@@ -178,14 +180,41 @@ server {
 
 ### 第 1 步：管理员登录控制台配置上游与定价
 浏览器访问 `https://llm.example.com/console/`（或本地 `http://localhost:8080/console/`）使用管理员账号登录：
-1. **上游渠道与号池**：新建上游渠道（如 `https://api.openai.com` 或 `https://api.deepseek.com`），填入一把或多把上游 API Key，配置模型映射（留空 `{}` 表示同名透传）。
-2. **模型定价目录**：添加对外开放的逻辑模型 ID（如 `gpt-4o-mini`、`text-embedding-3-small`）及每百万 Token 输入 / 可选缓存命中输入 / 输出美元单价。
-3. **租户与券码治理**：按需签发一次性注册**邀请码**与充值**兑换码**（`RDM-XXXX-XXXX`），或直接为账户调额。
+1. **上游渠道与号池**：点击「新建上游渠道」选择接口协议并填入对应 Base URL：
+   - **OpenAI 兼容渠道**：填写带 `/v1` 的地址，如 `https://api.openai.com/v1` 或 `https://api.deepseek.com/v1`；
+   - **Anthropic 原生渠道**：填写 `https://api.anthropic.com`（若使用已带 `/v1` 的第三方中转也可直接填入，网关会自动防重复拼接 `/v1`）；
+   - 填入一把或多把上游 API Key 并保存后，可在右侧抽屉点击「**测试连通性**」一键校验连通状态并复制上游模型 ID。
+2. **模型定价目录**：添加对外开放的逻辑模型 ID（如 `gpt-5.4`、`claude-sonnet-4-6`、`gpt-4o-mini`、`text-embedding-3-small`）及每百万 Token 输入 / 可选缓存命中输入 / 输出美元单价。
+3. **租户与券码治理**：按需签发一次性注册**邀请码**与充值**兑换码**（未核销券码可随时作废），或直接为账户调额、重置口令。
 
 ### 第 2 步：核销额度并签发虚拟子 Key
-在控制台「总览与钱包」输入兑换码充值（或管理员直接调额）后，进入「**我的 API Keys**」点击新建，复制仅展示一次的 `sk-pilot-...` 子 Key（也可直接在左侧「在线调试台」选 Key 流式试跑）。
+在控制台「总览与钱包」输入兑换码充值（或管理员直接调额）后，进入「**我的 API Keys**」点击新建，复制仅展示一次的 `sk-pilot-...` 子 Key（也可直接在左侧「流式调试台」选 Key 在线验证）。
 
-### 第 3 步：使用标准 OpenAI 协议或官方 SDK 调用
+### 第 3 步：接入 Claude Code、Codex CLI 或官方 SDK
+
+**Claude Code 原生接入（`POST /v1/messages` + `count_tokens` + Prompt Caching）**
+
+```bash
+# 注意：ANTHROPIC_BASE_URL 填写网关根域名，末尾不要加 /v1（SDK 会自动拼接 /v1/messages）
+export ANTHROPIC_BASE_URL="https://llm.example.com"
+export ANTHROPIC_AUTH_TOKEN="sk-pilot-your-subkey"
+claude
+```
+
+**Codex CLI / OpenAI Responses API 接入（`POST /v1/responses`）**
+
+在 `~/.codex/config.toml`（或 OpenAI SDK）中将 `base_url` 指向网关 `/v1`（网关原生转发 `/v1/responses` 且绝不注入非标 `stream_options`）：
+
+```toml
+model = "gpt-5.4"
+model_provider = "pilot"
+
+[model_providers.pilot]
+name = "Pilot Gate"
+base_url = "https://llm.example.com/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+```
 
 **cURL 流式对话（`POST /v1/chat/completions`）**
 
@@ -253,6 +282,7 @@ print(resp.choices[0].message.content)
 |---|---|---|---|
 | `PILOT_TRUSTED_PROXIES` | `--trusted-proxies` | 空（忽略转发头） | 逗号分隔的可信反代 IP/CIDR 白名单，右起剥离可信跳点提取真实客户端 IP |
 | `PILOT_ALLOW_PRIVATE_UPSTREAM` | `--allow-private-upstream` | `false` | 是否允许转发至私网/回环上游（如内网 Ollama/vLLM；`169.254.169.254` 始终封禁） |
+| `PILOT_OUTBOUND_PROXY` | `--outbound-proxy` | 空（全部直连） | 可选全局出站代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`，如 `http://127.0.0.1:7890`）；渠道可在控制台单独关闭「遵循系统出站代理」直连分流 |
 | `PILOT_MAX_USER_INFLIGHT` | `--max-user-inflight` | `16` | 单租户最大并发在途请求数（`1..=1024`） |
 | `PILOT_INFLIGHT_RESERVE_NANO_USD` | `--inflight-reserve-nano-usd` | `10000000`（`$0.01`） | 多并发在途流每路软水位预留额（`0..=1_000_000_000_000` nano-USD） |
 | `PILOT_LOG_RETENTION_DAYS` | `--log-retention-days` | `30` | `usage_logs` 保留天数（`0..=3650`，`0` 永久保留；`wallet_ledger` 永不清理） |

@@ -126,14 +126,14 @@ export function LogsPage() {
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="eyebrow">KEYSET CURSOR · ZERO-PAYLOAD AUDIT</span>
+            <span className="eyebrow">USAGE AUDIT LOGS</span>
             <Badge variant="ok" dot>
               网关零存储用户 Prompt 与补全正文
             </Badge>
           </div>
           <h2 className="text-xl font-semibold text-foreground">脱敏调用明细日志</h2>
           <p className="text-sm text-muted-foreground">
-            仅留存请求耗时、首包 TTFT、Token 用量（含流中断估算标记）、命中渠道与纳美元实扣金额。
+            仅留存请求耗时、首包延迟（TTFT）、Token 用量、命中渠道与实扣金额。
           </p>
         </div>
 

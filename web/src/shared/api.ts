@@ -3,6 +3,8 @@ import type {
   ApiErrorCode,
   ApiErrorEnvelope,
   BootstrapResponse,
+  ChangePasswordRequest,
+  ChangePasswordResponse,
   LoginRequest,
   MockScenario,
   RegisterRequest,
@@ -265,6 +267,13 @@ export function loginWithPassword(payload: LoginRequest): Promise<BootstrapRespo
 
 export function registerWithInvite(payload: RegisterRequest): Promise<BootstrapResponse> {
   return apiRequest<BootstrapResponse>("/auth/register", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function changeOwnPassword(payload: ChangePasswordRequest): Promise<ChangePasswordResponse> {
+  return apiRequest<ChangePasswordResponse>("/auth/password", {
     method: "POST",
     body: payload,
   });

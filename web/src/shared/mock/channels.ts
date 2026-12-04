@@ -10,6 +10,8 @@ import type {
   ListChannelsResponse,
   ListPricingsResponse,
   ModelPricingDto,
+  TestChannelRequest,
+  TestChannelResponse,
   UpdateChannelKeyRequest,
   UpdateChannelRequest,
   UpsertPricingRequest,
@@ -125,6 +127,8 @@ export function handleChannelAndPricingRoutes(
       id: store.nextId("ch"),
       name,
       baseUrl,
+      upstreamProtocol: payload?.upstreamProtocol === "anthropic" ? "anthropic" : "openai",
+      useOutboundProxy: payload?.useOutboundProxy ?? true,
       priority: payload?.priority ?? 1,
       weight: payload?.weight ?? 100,
       enabled: payload?.enabled ?? true,
@@ -162,6 +166,12 @@ export function handleChannelAndPricingRoutes(
         ch.baseUrl = payload.baseUrl.trim();
       }
       if (payload.name !== undefined) ch.name = payload.name.trim() || ch.name;
+      if (payload.upstreamProtocol !== undefined) {
+        ch.upstreamProtocol = payload.upstreamProtocol === "anthropic" ? "anthropic" : "openai";
+      }
+      if (payload.useOutboundProxy !== undefined) {
+        ch.useOutboundProxy = payload.useOutboundProxy;
+      }
       if (payload.priority !== undefined) ch.priority = payload.priority;
       if (payload.weight !== undefined) ch.weight = payload.weight;
       if (payload.enabled !== undefined) ch.enabled = payload.enabled;
@@ -177,6 +187,71 @@ export function handleChannelAndPricingRoutes(
       store.channels.splice(chIdx, 1);
       return empty204();
     }
+  }
+
+  const testChannelMatch = /^\/admin\/channels\/([^/]+)\/test$/.exec(subPath);
+  if (testChannelMatch && method === "POST") {
+    const ch = store.channels.find((c) => c.id === safeDecodeSegment(testChannelMatch[1] ?? ""));
+    if (!ch) return store.errorResponse(404, "NOT_FOUND", "上游渠道不存在");
+
+    const payload = parseJsonBody<TestChannelRequest>(body);
+    const requestedKeyId = payload?.keyId?.trim();
+    const targetKey = requestedKeyId
+      ? ch.keys.find((k) => k.id === requestedKeyId && k.enabled)
+      : ch.keys.find((k) => k.enabled);
+    if (!targetKey) {
+      return store.errorResponse(400, "VALIDATION_FAILED", "该渠道暂无启用中的号池密钥可供探测");
+    }
+
+    const ssrf = validateUpstreamUrl(ch.baseUrl);
+    if (!ssrf.ok) {
+      return store.errorResponse(400, "SSRF_BLOCKED", ssrf.reason, { fields: { baseUrl: ssrf.reason } });
+    }
+
+    let missingV1 = false;
+    if (ch.upstreamProtocol === "openai" && !ch.baseUrl.startsWith("mock://")) {
+      try {
+        const u = new URL(ch.baseUrl);
+        if (u.pathname === "" || u.pathname === "/") {
+          missingV1 = true;
+        }
+      } catch {
+        missingV1 = false;
+      }
+    }
+
+    if (missingV1) {
+      const failRes: TestChannelResponse = {
+        serverNowMs: now,
+        ok: false,
+        statusCode: 404,
+        latencyMs: 42,
+        testedKeyMask: targetKey.keyMask,
+        message: "上游返回 HTTP 404（请检查 OpenAI 兼容 Base URL 是否漏填 /v1）",
+        discoveredModels: [],
+      };
+      return jsonResponse(200, failRes);
+    }
+
+    const mappedModels = Object.values(ch.modelMap);
+    const defaultDiscovered =
+      ch.upstreamProtocol === "anthropic"
+        ? ["claude-sonnet-4-6", "claude-3-7-sonnet"]
+        : ["gpt-5.4", "gpt-5.4-mini", "gpt-4o", "gpt-4o-mini"];
+    const discoveredModels = Array.from(
+      new Set([...mappedModels, ...defaultDiscovered]),
+    ).slice(0, 100);
+
+    const okRes: TestChannelResponse = {
+      serverNowMs: now,
+      ok: true,
+      statusCode: 200,
+      latencyMs: ch.baseUrl.startsWith("mock://") ? 6 : 58,
+      testedKeyMask: targetKey.keyMask,
+      message: `连接成功，发现 ${discoveredModels.length} 个可用模型`,
+      discoveredModels,
+    };
+    return jsonResponse(200, okRes);
   }
 
   const addChKeyMatch = /^\/admin\/channels\/([^/]+)\/keys$/.exec(subPath);

@@ -1,4 +1,13 @@
-import { BanIcon, CheckCircle2Icon, SlidersHorizontalIcon, UsersIcon } from "lucide-react";
+import {
+  BanIcon,
+  CheckCircle2Icon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  KeyRoundIcon,
+  SlidersHorizontalIcon,
+  UsersIcon,
+} from "lucide-react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 import { ToneAvatar } from "@/components/ui/avatar";
@@ -8,6 +17,7 @@ import { SearchInput } from "@/components/ui/input";
 import { Panel } from "@/components/ui/panel";
 import { Skeleton, useDelayedFlag } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { ApiClientError } from "@/shared/api";
 import {
@@ -19,7 +29,7 @@ import {
 import { useCoarseNowMs } from "@/shared/polling";
 import type { AdminUserDto, UserStatus } from "@/shared/types";
 
-import { filterTenants, type TenantStatusFilter } from "./tenantModel";
+import { filterTenants, paginateItems, type TenantStatusFilter } from "./tenantModel";
 
 export interface TenantTablePanelProps {
   users: readonly AdminUserDto[] | undefined;
@@ -34,6 +44,7 @@ export interface TenantTablePanelProps {
   pendingStatusUserIds: ReadonlySet<string>;
   onToggleUserStatus: (userId: string, nextStatus: UserStatus) => Promise<AdminUserDto>;
   onOpenAdjustDialog: (user: AdminUserDto) => void;
+  onOpenResetPasswordDialog: (user: AdminUserDto) => void;
 }
 
 export function TenantTablePanel({
@@ -49,14 +60,17 @@ export function TenantTablePanel({
   pendingStatusUserIds,
   onToggleUserStatus,
   onOpenAdjustDialog,
+  onOpenResetPasswordDialog,
 }: TenantTablePanelProps) {
   const coarseNowMs = useCoarseNowMs();
   const showSkeleton = useDelayedFlag(isInitialPending && users === undefined, 150);
+  const [page, setPage] = useState(1);
 
   const allUsers = users ?? [];
   const activeCount = allUsers.filter((u) => u.status === "active").length;
   const disabledCount = allUsers.filter((u) => u.status === "disabled").length;
   const filtered = filterTenants(allUsers, searchQuery, statusFilter);
+  const paged = paginateItems(filtered, page, 20);
 
   const handleStatusClick = async (user: AdminUserDto) => {
     const nextStatus: UserStatus = user.status === "active" ? "disabled" : "active";
@@ -184,7 +198,7 @@ export function TenantTablePanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {filtered.map((tenant) => {
+              {paged.slice.map((tenant) => {
                 const isSelf = Boolean(currentAdminUserId && tenant.id === currentAdminUserId);
                 const isRowPending = pendingStatusUserIds.has(tenant.id);
                 const isLowBalance = tenant.balanceNanoUsd <= 0;
@@ -252,6 +266,39 @@ export function TenantTablePanel({
 
                     <td className="py-3 pr-3 pl-4 whitespace-nowrap">
                       <div className="flex items-center justify-end gap-2">
+                        {isSelf ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                tabIndex={0}
+                                className="inline-flex rounded-md outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                              >
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  disabled
+                                  aria-label="重置密码：请使用左下角修改登录密码入口"
+                                >
+                                  <KeyRoundIcon />
+                                  <span>重置密码</span>
+                                </Button>
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent>请使用左下角「修改登录密码」入口</TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() => onOpenResetPasswordDialog(tenant)}
+                          >
+                            <KeyRoundIcon />
+                            <span>重置密码</span>
+                          </Button>
+                        )}
+
                         <Button
                           type="button"
                           variant="outline"
@@ -307,6 +354,40 @@ export function TenantTablePanel({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {paged.showPagination && (
+        <div
+          data-testid="tenants-pagination"
+          className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground"
+        >
+          <span className="font-mono tabular-nums">
+            第 {formatInteger(paged.page)} / {formatInteger(paged.totalPages)} 页 · 共{" "}
+            {formatInteger(paged.totalItems)} 户
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={paged.page <= 1}
+              onClick={() => setPage(paged.page - 1)}
+            >
+              <ChevronLeftIcon className="size-3" />
+              <span>上一页</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={paged.page >= paged.totalPages}
+              onClick={() => setPage(paged.page + 1)}
+            >
+              <span>下一页</span>
+              <ChevronRightIcon className="size-3" />
+            </Button>
+          </div>
         </div>
       )}
     </Panel>

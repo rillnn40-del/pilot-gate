@@ -130,10 +130,10 @@ export function KeysPage() {
       {/* 页头：全页唯一落日渐变主按钮 (bg-cta) */}
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
-          <span className="eyebrow">SUB-KEY LIFECYCLE · OPTIMISTIC LOCK</span>
+          <span className="eyebrow">VIRTUAL API KEYS</span>
           <h2 className="text-xl font-semibold text-foreground">虚拟子密钥生命周期工作台</h2>
           <p className="text-sm text-muted-foreground">
-            分发带独立 RPM 限流、纳美元配额上限、模型白名单与过期策略的{" "}
+            分发带独立速率限制、消费配额上限、模型白名单与过期策略的{" "}
             <code className="font-mono text-ink-2">sk-pilot-...</code> 子密钥。
           </p>
         </div>

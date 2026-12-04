@@ -18,6 +18,7 @@ import type { AdminUserDto } from "@/shared/types";
 
 import { AdminRoleGuard } from "./AdminRoleGuard";
 import { AdjustBalanceDialog } from "./tenants/AdjustBalanceDialog";
+import { ResetTenantPasswordDialog } from "./tenants/ResetTenantPasswordDialog";
 import {
   resolveInviteLifecycle,
   resolveRedemptionLifecycle,
@@ -49,11 +50,19 @@ function TenantsGovernanceWorkspace() {
   const [adjustTargetSnapshot, setAdjustTargetSnapshot] = useState<AdminUserDto | null>(null);
   const [adjustOpenNonce, setAdjustOpenNonce] = useState(0);
 
+  const [resetPwOpen, setResetPwOpen] = useState(false);
+  const [resetPwTargetSnapshot, setResetPwTargetSnapshot] = useState<AdminUserDto | null>(null);
+  const [resetPwOpenNonce, setResetPwOpenNonce] = useState(0);
+
   const data = tenantsQuery.data;
   const liveTarget =
     adjustTargetSnapshot && data
       ? (data.users.find((u) => u.id === adjustTargetSnapshot.id) ?? adjustTargetSnapshot)
       : adjustTargetSnapshot;
+  const liveResetTarget =
+    resetPwTargetSnapshot && data
+      ? (data.users.find((u) => u.id === resetPwTargetSnapshot.id) ?? resetPwTargetSnapshot)
+      : resetPwTargetSnapshot;
 
   const handleOpenAdjust = (user: AdminUserDto) => {
     setAdjustTargetSnapshot(user);
@@ -61,21 +70,37 @@ function TenantsGovernanceWorkspace() {
     setAdjustOpen(true);
   };
 
+  const handleOpenResetPw = (user: AdminUserDto) => {
+    setResetPwTargetSnapshot(user);
+    setResetPwOpenNonce((n) => n + 1);
+    setResetPwOpen(true);
+  };
+
   const users = data?.users;
   const inviteCodes = data?.inviteCodes;
   const redemptionCodes = data?.redemptionCodes;
+  const summary = data?.summary;
 
-  const activeUsersCount = users ? users.filter((u) => u.status === "active").length : null;
-  const availableInvitesCount = inviteCodes
-    ? inviteCodes.filter((c) => resolveInviteLifecycle(c, calibratedNowMs) === "unused").length
-    : null;
-  const unredeemedTotalNanoUsd = redemptionCodes
-    ? Number(
-        redemptionCodes
-          .filter((c) => resolveRedemptionLifecycle(c, calibratedNowMs) === "unused")
-          .reduce((acc, c) => acc + BigInt(Math.trunc(c.amountNanoUsd)), 0n),
-      )
-    : null;
+  const totalUsersCount = summary?.totalUsers ?? (users ? users.length : null);
+  const activeUsersCount =
+    summary?.activeUsers ?? (users ? users.filter((u) => u.status === "active").length : null);
+  const totalInvitesCount = summary?.totalInvites ?? (inviteCodes ? inviteCodes.length : null);
+  const availableInvitesCount =
+    summary?.unusedInvites ??
+    (inviteCodes
+      ? inviteCodes.filter((c) => resolveInviteLifecycle(c, calibratedNowMs) === "unused").length
+      : null);
+  const totalRedemptionsCount =
+    summary?.totalRedemptions ?? (redemptionCodes ? redemptionCodes.length : null);
+  const unredeemedTotalNanoUsd =
+    summary?.unredeemedTotalNanoUsd ??
+    (redemptionCodes
+      ? Number(
+          redemptionCodes
+            .filter((c) => resolveRedemptionLifecycle(c, calibratedNowMs) === "unused")
+            .reduce((acc, c) => acc + BigInt(Math.trunc(c.amountNanoUsd)), 0n),
+        )
+      : null);
 
   const syncErrorMsg =
     tenantsQuery.error instanceof ApiClientError
@@ -125,7 +150,7 @@ function TenantsGovernanceWorkspace() {
                 {activeUsersCount !== null ? formatInteger(activeUsersCount) : "—"}
               </div>
               <p className="mt-auto text-xs text-muted-foreground">
-                注册总数 {users ? formatInteger(users.length) : "—"} · 停用即刻吊销管控会话
+                注册总数 {totalUsersCount !== null ? formatInteger(totalUsersCount) : "—"} · 停用即刻吊销管控会话
               </p>
             </Panel>
           </Reveal>
@@ -141,7 +166,7 @@ function TenantsGovernanceWorkspace() {
                 {availableInvitesCount !== null ? formatInteger(availableInvitesCount) : "—"}
               </div>
               <p className="mt-auto text-xs text-muted-foreground">
-                累计签发 {inviteCodes ? formatInteger(inviteCodes.length) : "—"} 张
+                累计签发 {totalInvitesCount !== null ? formatInteger(totalInvitesCount) : "—"} 张
               </p>
             </Panel>
           </Reveal>
@@ -150,14 +175,14 @@ function TenantsGovernanceWorkspace() {
             <Panel
               eyebrow="UNREDEEMED POOL"
               title="待核销兑换码面额池"
-              action={<Badge variant="neutral">单写池锁保护</Badge>}
+              action={<Badge variant="neutral">未核销总额</Badge>}
               bodyClassName="gap-2"
             >
               <div className="font-mono text-2xl font-semibold tabular-nums text-foreground">
                 {formatNanoUsd(unredeemedTotalNanoUsd)}
               </div>
               <p className="mt-auto text-xs text-muted-foreground">
-                累计签发兑换码 {redemptionCodes ? formatInteger(redemptionCodes.length) : "—"} 张
+                累计签发兑换码 {totalRedemptionsCount !== null ? formatInteger(totalRedemptionsCount) : "—"} 张
               </p>
             </Panel>
           </Reveal>
@@ -178,6 +203,7 @@ function TenantsGovernanceWorkspace() {
             pendingStatusUserIds={pendingUserIds}
             onToggleUserStatus={toggleStatus}
             onOpenAdjustDialog={handleOpenAdjust}
+            onOpenResetPasswordDialog={handleOpenResetPw}
           />
         </Reveal>
 
@@ -203,6 +229,13 @@ function TenantsGovernanceWorkspace() {
         targetUser={liveTarget}
         openNonce={adjustOpenNonce}
         currentAdminId={currentAdminId}
+      />
+
+      <ResetTenantPasswordDialog
+        open={resetPwOpen}
+        onOpenChange={setResetPwOpen}
+        targetUser={liveResetTarget}
+        openNonce={resetPwOpenNonce}
       />
     </>
   );

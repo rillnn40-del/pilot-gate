@@ -23,6 +23,7 @@ import { bootstrapQueryOptions, queryKeys } from "@/shared/queryKeys";
 import type { BootstrapResponse } from "@/shared/types";
 
 import { AppShellSkeleton } from "./AppShellSkeleton";
+import { ChangePasswordDialog } from "./ChangePasswordDialog";
 import { CommandPalette } from "./CommandPalette";
 import { type ConsoleNavPath, normalizeRouteSubpath } from "./navItems";
 import { SidebarNav } from "./SidebarNav";
@@ -116,6 +117,8 @@ export function AppShell({ renderAuthPage }: AppShellProps) {
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [changePasswordNonce, setChangePasswordNonce] = useState(0);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   const bootstrapQuery = useQuery({
@@ -131,11 +134,19 @@ export function AppShell({ renderAuthPage }: AppShellProps) {
     setSignedOutLatched(true);
     setCommandOpen(false);
     setMobileNavOpen(false);
+    setChangePasswordOpen(false);
     setSessionEpoch((e) => e + 1);
     setSessionCsrfToken(null);
     notifySessionCleared();
     queryClient.clear();
-  }, [queryClient, setSignedOutLatched, setCommandOpen, setMobileNavOpen, setSessionEpoch]);
+  }, [
+    queryClient,
+    setSignedOutLatched,
+    setCommandOpen,
+    setMobileNavOpen,
+    setChangePasswordOpen,
+    setSessionEpoch,
+  ]);
 
   useEffect(() => {
     return registerSessionExpiredHandler(() => {
@@ -237,6 +248,10 @@ export function AppShell({ renderAuthPage }: AppShellProps) {
           adminBasePath={adminBasePath}
           isLoggingOut={isLoggingOut}
           onLogout={() => void handleLogout()}
+          onOpenChangePassword={() => {
+            setChangePasswordNonce((n) => n + 1);
+            setChangePasswordOpen(true);
+          }}
           allowPing
         />
       </aside>
@@ -255,6 +270,11 @@ export function AppShell({ renderAuthPage }: AppShellProps) {
             adminBasePath={adminBasePath}
             isLoggingOut={isLoggingOut}
             onLogout={() => void handleLogout()}
+            onOpenChangePassword={() => {
+              setMobileNavOpen(false);
+              setChangePasswordNonce((n) => n + 1);
+              setChangePasswordOpen(true);
+            }}
             onNavigate={() => setMobileNavOpen(false)}
             allowPing={false}
           />
@@ -312,6 +332,14 @@ export function AppShell({ renderAuthPage }: AppShellProps) {
         onNavigate={handleNavigate}
         onRefreshAll={handleRefreshAll}
         onLogout={() => void handleLogout()}
+      />
+
+      {/* 左下角个人改密对话框（常驻壳层内，200ms 退场保活） */}
+      <ChangePasswordDialog
+        open={changePasswordOpen}
+        onOpenChange={setChangePasswordOpen}
+        sessionEmail={boot.session.email}
+        openNonce={changePasswordNonce}
       />
     </div>
   );

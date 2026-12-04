@@ -1,12 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  ActivityIcon,
+  CheckIcon,
+  CopyIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   Trash2Icon,
   TriangleAlertIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
 
 import {
@@ -33,9 +36,17 @@ import {
 } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ApiClientError } from "@/shared/api";
+import { copyText, formatLatencyMs } from "@/shared/format";
 import { queryKeys } from "@/shared/queryKeys";
-import type { ChannelDto, ListChannelsResponse } from "@/shared/types";
+import type {
+  ChannelDto,
+  ChannelProtocol,
+  ListChannelsResponse,
+  TestChannelResponse,
+} from "@/shared/types";
 
 import { ChannelKeyPoolSection } from "./ChannelKeyPoolSection";
 import {
@@ -43,11 +54,13 @@ import {
   formatPriorityCode,
   parseModelMapText,
   serializeModelMapText,
+  shouldWarnMissingOpenAiV1Path,
 } from "./model";
 import {
   deleteAdminChannel,
   fetchAdminChannels,
   formatApiErrorMessage,
+  testAdminChannel,
   updateAdminChannel,
 } from "./queries";
 
@@ -61,6 +74,8 @@ export interface ChannelDetailSheetProps {
 interface ChannelFormValues {
   name: string;
   baseUrl: string;
+  upstreamProtocol: ChannelProtocol;
+  useOutboundProxy: boolean;
   priority: number;
   weight: number;
   timeoutMs: number;
@@ -73,6 +88,8 @@ function toFormValues(channel: ChannelDto): ChannelFormValues {
   return {
     name: channel.name,
     baseUrl: channel.baseUrl,
+    upstreamProtocol: channel.upstreamProtocol,
+    useOutboundProxy: channel.useOutboundProxy,
     priority: channel.priority,
     weight: channel.weight,
     timeoutMs: channel.timeoutMs,
@@ -125,6 +142,8 @@ export function ChannelDetailSheet({
       : {
           name: "",
           baseUrl: "",
+          upstreamProtocol: "openai",
+          useOutboundProxy: true,
           priority: 1,
           weight: 100,
           timeoutMs: 30_000,
@@ -160,6 +179,23 @@ export function ChannelDetailSheet({
   const [deleteChannelOpen, setDeleteChannelOpen] = useState(false);
   const [isDeletingChannel, setIsDeletingChannel] = useState(false);
 
+  // 一键连通性探测与发现模型复制反馈
+  const [isTestingChannel, setIsTestingChannel] = useState(false);
+  const [probeResult, setProbeResult] = useState<TestChannelResponse | null>(null);
+  const [copiedModelId, setCopiedModelId] = useState<string | null>(null);
+  const copyModelTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyModelTimerRef.current !== null) {
+        window.clearTimeout(copyModelTimerRef.current);
+      }
+    };
+  }, []);
+
+  const watchedProtocol = useWatch({ control, name: "upstreamProtocol" }) ?? "openai";
+  const watchedBaseUrl = useWatch({ control, name: "baseUrl" }) ?? "";
+
   const priorityRef = useRef<NumericDraftHandle>(null);
   const weightRef = useRef<NumericDraftHandle>(null);
   const timeoutRef = useRef<NumericDraftHandle>(null);
@@ -178,6 +214,7 @@ export function ChannelDetailSheet({
       setBaselineChannel(liveChannel);
       setConflictNotice(null);
       setSsrfBlockedError(null);
+      setProbeResult(null);
       setPriorityDraftDirty(false);
       setWeightDraftDirty(false);
       setTimeoutDraftDirty(false);
@@ -257,6 +294,8 @@ export function ChannelDetailSheet({
     return {
       name: trimmedName,
       baseUrl: trimmedUrl,
+      upstreamProtocol: current.upstreamProtocol,
+      useOutboundProxy: current.useOutboundProxy,
       priority: committedPriority ?? current.priority,
       weight: committedWeight ?? current.weight,
       timeoutMs: committedTimeout ?? current.timeoutMs,
@@ -425,6 +464,46 @@ export function ChannelDetailSheet({
     }
   };
 
+  const handleTestConnectivity = async () => {
+    if (!displayChannel || isTestingChannel) return;
+    setIsTestingChannel(true);
+    try {
+      const res = await testAdminChannel(displayChannel.id);
+      setProbeResult(res);
+      if (res.ok) {
+        toast.success(`渠道「${displayChannel.name}」连通性正常`, {
+          description: `HTTP ${res.statusCode ?? 200} · 耗时 ${formatLatencyMs(res.latencyMs)}`,
+        });
+      } else {
+        toast.warning(`渠道「${displayChannel.name}」探测返回异常`, {
+          description: res.message,
+        });
+      }
+    } catch (err) {
+      toast.error(formatApiErrorMessage(err, "渠道连通性探测请求失败"));
+    } finally {
+      setIsTestingChannel(false);
+    }
+  };
+
+  const handleCopyDiscoveredModel = async (modelId: string) => {
+    const ok = await copyText(modelId);
+    if (ok) {
+      setCopiedModelId(modelId);
+      toast.success(`已复制模型 ID「${modelId}」`);
+      if (copyModelTimerRef.current !== null) {
+        window.clearTimeout(copyModelTimerRef.current);
+      }
+      copyModelTimerRef.current = window.setTimeout(() => {
+        copyModelTimerRef.current = null;
+        setCopiedModelId((curr) => (curr === modelId ? null : curr));
+      }, 1600);
+    } else {
+      toast.error("复制模型 ID 失败");
+    }
+  };
+
+  const hasEnabledProbeKey = Boolean(displayChannel?.keys.some((k) => k.enabled));
   const isSheetLocked = isSaving || isOverwriting || isDeletingChannel;
 
   return (
@@ -449,6 +528,9 @@ export function ChannelDetailSheet({
                   <Badge variant={displayChannel.priority === 1 ? "solid" : "outline"} pixel>
                     {formatPriorityCode(displayChannel.priority)}
                   </Badge>
+                  <Badge variant="outline">
+                    {displayChannel.upstreamProtocol === "anthropic" ? "Anthropic" : "OpenAI"}
+                  </Badge>
                   <Badge variant="neutral" pixel>
                     {`V${baseline?.version ?? displayChannel.version}`}
                   </Badge>
@@ -461,9 +543,105 @@ export function ChannelDetailSheet({
                 </div>
                 <SheetTitle>{displayChannel.name}</SheetTitle>
                 <SheetDescription>
-                  编辑上游端点、路由优先级与模型别名映射，受乐观锁 expectedVersion 并发保护。
+                  编辑上游端点、接口协议、路由权重与模型映射，支持一键测活发现模型。
                 </SheetDescription>
               </SheetHeader>
+
+              {/* 顶部一键连通性探测与上游模型发现操作区 */}
+              <div className="flex flex-col gap-2.5 rounded-lg bg-sunken p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">上游连通性与模型探测</span>
+                    <p className="text-muted-foreground">
+                      使用已保存端点与首把启用密钥请求模型列表，不触发冷却退避计数。
+                    </p>
+                  </div>
+                  {hasEnabledProbeKey ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      loading={isTestingChannel}
+                      onClick={() => void handleTestConnectivity()}
+                    >
+                      <ActivityIcon className="size-3" />
+                      <span>{isTestingChannel ? "正在探测…" : "测试连通性"}</span>
+                    </Button>
+                  ) : (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          tabIndex={0}
+                          className="inline-flex rounded-md outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                        >
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            disabled
+                            aria-label="测试连通性：请先在下方号池添加至少一把启用中的密钥"
+                          >
+                            <ActivityIcon className="size-3" />
+                            <span>测试连通性</span>
+                          </Button>
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>请先在下方号池添加至少一把启用中的密钥</TooltipContent>
+                    </Tooltip>
+                  )}
+                </div>
+
+                {probeResult && (
+                  <div
+                    data-testid="channel-probe-result"
+                    className="flex flex-col gap-2 rounded-md bg-card p-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant={probeResult.ok ? "ok" : "err"} dot>
+                        {probeResult.ok ? "连通正常" : "探测异常"}
+                      </Badge>
+                      <Badge variant="neutral" className="font-mono tabular-nums">
+                        {probeResult.statusCode !== null ? `HTTP ${probeResult.statusCode}` : "无响应码"}
+                      </Badge>
+                      <span className="font-mono tabular-nums text-muted-foreground">
+                        耗时 {formatLatencyMs(probeResult.latencyMs)} · 密钥 {probeResult.testedKeyMask}
+                      </span>
+                    </div>
+                    <p className={probeResult.ok ? "text-ink-2" : "font-medium text-err"}>
+                      {probeResult.message}
+                    </p>
+
+                    {probeResult.discoveredModels.length > 0 && (
+                      <div className="flex flex-col gap-1.5 border-t pt-2">
+                        <span className="text-muted-foreground">
+                          发现上游模型（点击一键复制模型 ID）：
+                        </span>
+                        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                          {probeResult.discoveredModels.map((modelId) => {
+                            const isCopied = copiedModelId === modelId;
+                            return (
+                              <button
+                                key={modelId}
+                                type="button"
+                                aria-label={`复制模型 ID ${modelId}`}
+                                onClick={() => void handleCopyDiscoveredModel(modelId)}
+                                className="inline-flex items-center gap-1 rounded-sm bg-sunken px-2 py-0.5 font-mono text-xs text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                              >
+                                <span>{modelId}</span>
+                                {isCopied ? (
+                                  <CheckIcon className="size-3 text-ok" aria-hidden="true" />
+                                ) : (
+                                  <CopyIcon className="size-3 text-muted-foreground" aria-hidden="true" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* L2 412 CONFLICT_STALE_VERSION 页内非阻塞冲突提示条 */}
               {showConflictBanner && (
@@ -533,6 +711,46 @@ export function ChannelDetailSheet({
                   </div>
 
                   <div className="flex flex-col gap-1.5 sm:col-span-2">
+                    <Label>
+                      接口协议
+                      <DirtyDot dirty={Boolean(dirtyFields.upstreamProtocol)} />
+                    </Label>
+                    <Controller
+                      control={control}
+                      name="upstreamProtocol"
+                      render={({ field }) => (
+                        <ToggleGroup
+                          type="single"
+                          size="sm"
+                          aria-label="接口协议"
+                          value={field.value}
+                          onValueChange={(val) => {
+                            if (val === "openai" || val === "anthropic") {
+                              field.onChange(val);
+                            }
+                          }}
+                          className="w-full"
+                        >
+                          <ToggleGroupItem
+                            value="openai"
+                            disabled={isSaving || isOverwriting}
+                            className="flex-1"
+                          >
+                            OpenAI 兼容
+                          </ToggleGroupItem>
+                          <ToggleGroupItem
+                            value="anthropic"
+                            disabled={isSaving || isOverwriting}
+                            className="flex-1"
+                          >
+                            Anthropic 原生
+                          </ToggleGroupItem>
+                        </ToggleGroup>
+                      )}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 sm:col-span-2">
                     <Label htmlFor="sheet-ch-baseurl">
                       上游 Base URL
                       <DirtyDot dirty={Boolean(dirtyFields.baseUrl)} />
@@ -568,6 +786,10 @@ export function ChannelDetailSheet({
                           （当前草稿已保留，请修正为合规公网地址）
                         </span>
                       </div>
+                    ) : shouldWarnMissingOpenAiV1Path(watchedProtocol, watchedBaseUrl) ? (
+                      <span id="sheet-ch-baseurl-hint" className="text-xs font-medium text-warn">
+                        常见 OpenAI 兼容端点需带 /v1（如 https://api.openai.com/v1）
+                      </span>
                     ) : (
                       <span id="sheet-ch-baseurl-hint" className="text-xs text-muted-foreground">
                         受 SSRF 防护保护，默认拒绝 127.0.0.1、RFC1918 私网与 169.254.169.254。
@@ -671,12 +893,36 @@ export function ChannelDetailSheet({
 
                   <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
                     <div className="min-w-0">
+                      <Label htmlFor="sheet-ch-outbound-proxy" className="text-foreground">
+                        遵循系统出站代理
+                        <DirtyDot dirty={Boolean(dirtyFields.useOutboundProxy)} />
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        进程配置 PILOT_OUTBOUND_PROXY 时生效；国内直连渠道可关闭此项分流直连
+                      </p>
+                    </div>
+                    <Controller
+                      control={control}
+                      name="useOutboundProxy"
+                      render={({ field }) => (
+                        <Switch
+                          id="sheet-ch-outbound-proxy"
+                          checked={field.value}
+                          onCheckedChange={(checked) => field.onChange(checked)}
+                          disabled={isSaving || isOverwriting}
+                        />
+                      )}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-2.5 sm:col-span-2">
+                    <div className="min-w-0">
                       <Label htmlFor="sheet-ch-include-usage" className="text-foreground">
                         流式自动注入 include_usage
                         <DirtyDot dirty={Boolean(dirtyFields.injectIncludeUsage)} />
                       </Label>
                       <p className="text-xs text-muted-foreground">
-                        兼容拒收未知 stream_options 字段的上游端点时可关闭，自动回退 UTF-8 字节估算结算
+                        仅作用于 OpenAI Chat Completions 流式请求（Responses 与 Anthropic 原生自动忽略）
                       </p>
                     </div>
                     <Controller

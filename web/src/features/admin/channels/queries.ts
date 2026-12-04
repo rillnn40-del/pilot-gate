@@ -16,6 +16,8 @@ import type {
   ChannelKeyDto,
   CreateChannelRequest,
   ListChannelsResponse,
+  TestChannelRequest,
+  TestChannelResponse,
   UpdateChannelKeyRequest,
   UpdateChannelRequest,
 } from "@/shared/types";
@@ -61,6 +63,19 @@ export function deleteAdminChannel(channelId: string): Promise<void> {
   return apiRequest<void>(`/admin/channels/${encodeURIComponent(channelId)}`, {
     method: "DELETE",
   });
+}
+
+export function testAdminChannel(
+  channelId: string,
+  payload?: TestChannelRequest,
+): Promise<TestChannelResponse> {
+  return apiRequest<TestChannelResponse>(
+    `/admin/channels/${encodeURIComponent(channelId)}/test`,
+    {
+      method: "POST",
+      body: payload ?? {},
+    },
+  );
 }
 
 export function addChannelKey(

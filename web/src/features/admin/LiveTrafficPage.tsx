@@ -56,14 +56,14 @@ function LiveTrafficDashboardInner() {
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="eyebrow">1HZ SSE TELEMETRY · 37.5S WATCHDOG · RAF BATCH</span>
+            <span className="eyebrow">LIVE TRAFFIC TELEMETRY</span>
             <Badge variant={statusBadge.variant} dot data-testid="live-connection-badge">
               {statusBadge.label}
             </Badge>
           </div>
-          <h2 className="text-xl font-semibold text-foreground">1Hz 实时流量监控大盘</h2>
+          <h2 className="text-xl font-semibold text-foreground">实时流量监控大盘</h2>
           <p className="text-sm text-muted-foreground">
-            受控 SSE 单帧合并推送，后台标签页自动暂停重连循环，零强制重排整数像素监控。
+            实时追踪网关请求速率、Token 吞吐与最近调用事件，切至后台标签页时自动挂起重连循环。
           </p>
         </div>
 

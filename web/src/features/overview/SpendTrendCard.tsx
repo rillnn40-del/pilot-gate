@@ -49,7 +49,7 @@ export function SpendTrendCard({ buckets, isInitialPending }: SpendTrendCardProp
     <Panel
       eyebrow="14-DAY ACTIVITY"
       title="最近 14 日消费与请求趋势"
-      description="按自然日聚合纳美元扣费与代理请求量；点击任一像素柱可检视当日明细。"
+      description="按自然日汇总每日消费金额与代理请求量；点击任一像素柱可检视当日明细。"
       action={
         <div className="flex flex-wrap items-center gap-2">
           {summary.totalFailedRequests > 0 && (

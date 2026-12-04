@@ -5,6 +5,9 @@ import type { AdminUserDto, InviteCodeDto, RedemptionCodeDto } from "@/shared/ty
 import {
   filterTenants,
   formatBatchCodesClipboardText,
+  generateStrongPassword,
+  matchesVoucherStatusFilter,
+  paginateItems,
   parseOptionalExpiresInDays,
   parsePositiveUsdFaceValue,
   parseSignedUsdAdjustment,
@@ -97,15 +100,20 @@ describe("tenantModel pure functions", () => {
         createdBy: "usr_admin",
         usedBy: null,
         usedAtMs: null,
+        revokedAtMs: null,
         expiresAtMs: now + 60_000,
         createdAtMs: now - 60_000,
       };
       const expiredInvite: InviteCodeDto = { ...unusedInvite, expiresAtMs: now };
+      const revokedInvite: InviteCodeDto = { ...unusedInvite, revokedAtMs: now - 5 };
       const usedInvite: InviteCodeDto = { ...expiredInvite, usedBy: "usr_alice", usedAtMs: now - 10 };
 
       expect(resolveInviteLifecycle(unusedInvite, now)).toBe("unused");
       expect(resolveInviteLifecycle(expiredInvite, now)).toBe("expired");
+      expect(resolveInviteLifecycle(revokedInvite, now)).toBe("revoked");
       expect(resolveInviteLifecycle(usedInvite, now)).toBe("used");
+      expect(matchesVoucherStatusFilter("revoked", "revoked")).toBe(true);
+      expect(matchesVoucherStatusFilter("revoked", "unused")).toBe(false);
 
       const rdm: RedemptionCodeDto = {
         code: "RDM-1",
@@ -114,10 +122,14 @@ describe("tenantModel pure functions", () => {
         createdBy: "usr_admin",
         redeemedBy: "usr_alice",
         redeemedAtMs: now - 100,
+        revokedAtMs: null,
         expiresAtMs: null,
         createdAtMs: now - 1000,
       };
       expect(resolveRedemptionLifecycle(rdm, now)).toBe("used");
+      expect(resolveRedemptionLifecycle({ ...rdm, redeemedBy: null, revokedAtMs: now }, now)).toBe(
+        "revoked",
+      );
     });
 
     it("filters tenants by trimmed search query and status while keeping trailing-space safety", () => {
@@ -150,6 +162,27 @@ describe("tenantModel pure functions", () => {
       expect(filterTenants(users, "alice ", "all").map((u) => u.id)).toEqual(["usr_alice"]);
       expect(filterTenants(users, "", "disabled").map((u) => u.id)).toEqual(["usr_alice"]);
       expect(filterTenants(users, "", "active").map((u) => u.id)).toEqual(["usr_admin"]);
+    });
+
+    it("paginates lists cleanly and hides pagination bar when <= pageSize", () => {
+      const short = Array.from({ length: 20 }, (_, i) => i + 1);
+      const pShort = paginateItems(short, 1, 20);
+      expect(pShort.showPagination).toBe(false);
+      expect(pShort.slice).toHaveLength(20);
+
+      const long = Array.from({ length: 25 }, (_, i) => i + 1);
+      const pPage2 = paginateItems(long, 2, 20);
+      expect(pPage2.showPagination).toBe(true);
+      expect(pPage2.totalPages).toBe(2);
+      expect(pPage2.slice).toEqual([21, 22, 23, 24, 25]);
+      // Clamps out-of-range page automatically
+      expect(paginateItems(long, 99, 20).page).toBe(2);
+
+      const pw = generateStrongPassword(16);
+      expect(pw).toHaveLength(16);
+      expect(/[A-Z]/.test(pw)).toBe(true);
+      expect(/[a-z]/.test(pw)).toBe(true);
+      expect(/[0-9]/.test(pw)).toBe(true);
     });
   });
 });

@@ -23,7 +23,7 @@ export function AuthHeroPanel() {
               PILOT GATE
             </span>
             <span className="font-pixel text-pixel tracking-[1px] text-[#a39b90]">
-              OPENAI-COMPATIBLE GATEWAY
+              MULTI-PROTOCOL LLM GATEWAY
             </span>
           </div>
         </div>
@@ -38,13 +38,13 @@ export function AuthHeroPanel() {
 
       <div className="flex max-w-xl flex-col gap-3">
         <span className="font-pixel text-pixel tracking-[1px] text-[#a39b90]">
-          DATA PLANE /V1 · MULTI-TENANT SUB-KEYS · NANO-USD LEDGER
+          OPENAI &amp; ANTHROPIC /V1 · MULTI-TENANT SUB-KEYS · USAGE LEDGER
         </span>
         <h2 className="text-2xl font-semibold text-[#f5f1ea]">
           轻量化多租户 LLM 网关与虚拟子 Key 分发台
         </h2>
         <p className="text-base text-[#a39b90]">
-          上游真实密钥经 AES-256-GCM 加密托管并支持首包前自动故障切换；下游分发受速率、模型白名单与纳美元配额约束的{" "}
+          上游真实密钥经 AES-256-GCM 加密托管并支持首包前自动故障切换；下游分发受速率、模型白名单与消费配额约束的{" "}
           <code className="rounded-xs bg-[#181512] px-1.5 py-0.5 font-mono text-sm text-[#f5f1ea]">
             sk-pilot-
           </code>{" "}

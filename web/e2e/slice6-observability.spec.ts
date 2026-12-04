@@ -44,7 +44,7 @@ test.describe("Slice 6 Observability — 脱敏调用明细日志、1Hz 实时�
       // 2. /console/admin/live 实时 SSE 吞吐像素柱图与事件到达 + 双主题无障碍扫描
       await page.goto("/console/admin/live");
       await expect(page.getByRole("heading", { name: "实时流量监控", level: 1 })).toBeVisible();
-      await expect(page.getByRole("heading", { name: "1Hz 实时流量监控大盘", level: 2 })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "实时流量监控大盘", level: 2 })).toBeVisible();
       await expect(page.getByTestId("live-connection-badge")).toContainText("实时流在线");
       await expect(page.getByTestId("live-pixel-chart-requests")).toBeVisible();
       await expect(page.getByTestId("live-pixel-chart-tokens")).toBeVisible();
