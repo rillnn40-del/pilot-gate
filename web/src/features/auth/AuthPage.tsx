@@ -1,4 +1,3 @@
-import { zodResolver } from "@hookform/resolvers/zod";
 import { LaptopIcon, MoonIcon, OctagonXIcon, SunIcon } from "lucide-react";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
@@ -16,10 +15,10 @@ import { AuthHeroPanel } from "./AuthHeroPanel";
 import {
   type AuthFormMode,
   extractAuthErrorPresentation,
-  loginFormSchema,
+  loginFormResolver,
   type LoginFormValues,
   normalizeInviteCode,
-  registerFormSchema,
+  registerFormResolver,
   type RegisterFormValues,
 } from "./authSchemas";
 import { DevDemoBar, type DevDemoPreset } from "./DevDemoBar";
@@ -35,7 +34,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
   const [registerErrorBanner, setRegisterErrorBanner] = useState<string | null>(null);
 
   const loginForm = useForm<LoginFormValues>({
-    resolver: zodResolver(loginFormSchema),
+    resolver: loginFormResolver,
     defaultValues: {
       email: "",
       password: "",
@@ -43,7 +42,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
   });
 
   const registerForm = useForm<RegisterFormValues>({
-    resolver: zodResolver(registerFormSchema),
+    resolver: registerFormResolver,
     defaultValues: {
       inviteCode: "",
       email: "",

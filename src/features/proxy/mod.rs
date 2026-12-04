@@ -13,7 +13,6 @@ mod upstream;
 
 use axum::Router;
 use axum::routing::{get, post};
-use eventsource_stream as _;
 
 use crate::app::AppState;
 

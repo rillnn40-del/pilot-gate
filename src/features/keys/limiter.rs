@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use governor::clock::{Clock, DefaultClock};
 use governor::state::{InMemoryState, NotKeyed};
@@ -10,11 +10,14 @@ use governor::{Quota, RateLimiter};
 
 use crate::shared::error::{ApiError, OpenAiError};
 
+const MAX_TRACKED_KEY_BUCKETS: usize = 10_000;
+
 type DirectGcraLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
 struct KeyBucket {
     rpm_limit: u32,
     limiter: Arc<DirectGcraLimiter>,
+    last_seen: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -62,24 +65,37 @@ impl KeyRateLimiter {
             return Err(60);
         };
 
+        let now = Instant::now();
         let limiter = {
             let mut guard = self
                 .buckets
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.get(key_id) {
-                Some(existing) if existing.rpm_limit == capped_rpm => Arc::clone(&existing.limiter),
-                _ => {
-                    let fresh = Arc::new(RateLimiter::direct(Quota::per_minute(nz_rpm)));
-                    guard.insert(
-                        key_id.to_string(),
-                        KeyBucket {
-                            rpm_limit: capped_rpm,
-                            limiter: Arc::clone(&fresh),
-                        },
-                    );
-                    fresh
+            if let Some(existing) = guard.get_mut(key_id)
+                && existing.rpm_limit == capped_rpm
+            {
+                existing.last_seen = now;
+                Arc::clone(&existing.limiter)
+            } else {
+                if !guard.contains_key(key_id)
+                    && guard.len() >= MAX_TRACKED_KEY_BUCKETS
+                    && let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, bucket)| bucket.last_seen)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
                 }
+                let fresh = Arc::new(RateLimiter::direct(Quota::per_minute(nz_rpm)));
+                guard.insert(
+                    key_id.to_string(),
+                    KeyBucket {
+                        rpm_limit: capped_rpm,
+                        limiter: Arc::clone(&fresh),
+                        last_seen: now,
+                    },
+                );
+                fresh
             }
         };
 
@@ -99,6 +115,14 @@ impl KeyRateLimiter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(key_id);
+    }
+
+    #[cfg(test)]
+    fn tracked_bucket_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Data-plane (`/v1/*`) convenience wrapper returning OpenAI-compatible `429` + `Retry-After`.
@@ -173,6 +197,46 @@ mod tests {
         assert_eq!(ceil_duration_secs_min_one(Duration::from_nanos(1)), 1);
         assert_eq!(ceil_duration_secs_min_one(Duration::from_secs(1)), 1);
         assert_eq!(ceil_duration_secs_min_one(Duration::from_millis(1001)), 2);
+    }
+
+    #[test]
+    fn key_rate_limiter_caps_buckets_at_10k_and_evicts_least_recently_seen_zombie_keys() {
+        let limiter = KeyRateLimiter::new();
+
+        // 1. Seed oldest zombie key (rpm = 1 -> consumed once)
+        assert!(limiter.check("vk_zombie_oldest", 1).is_ok());
+        std::thread::sleep(Duration::from_millis(5));
+
+        // 2. Seed an active key (rpm = 1) and fill up to 10,000 total buckets
+        assert!(limiter.check("vk_hot_active", 1).is_ok());
+        std::thread::sleep(Duration::from_millis(5));
+        for idx in 0..9_998 {
+            assert!(limiter.check(&format!("vk_fill_{idx}"), 60).is_ok());
+        }
+        assert_eq!(limiter.tracked_bucket_count(), 10_000);
+
+        // 3. Touch `vk_hot_active` again (rate-limited hit still refreshes `last_seen`)
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(limiter.check("vk_hot_active", 1).is_err());
+
+        // 4. Insert 10 brand-new keys beyond the 10,000 cap
+        std::thread::sleep(Duration::from_millis(5));
+        for idx in 0..10 {
+            assert!(limiter.check(&format!("vk_overflow_{idx}"), 60).is_ok());
+        }
+
+        // Cap must hold strictly at 10,000, oldest zombie evicted, hot active key retained
+        assert_eq!(limiter.tracked_bucket_count(), 10_000);
+        assert!(
+            limiter.check("vk_hot_active", 1).is_err(),
+            "recently seen active key must remain rate-limited and not be evicted"
+        );
+        let has_zombie = limiter
+            .buckets
+            .lock()
+            .unwrap()
+            .contains_key("vk_zombie_oldest");
+        assert!(!has_zombie, "oldest zombie key bucket must be evicted");
     }
 
     #[test]

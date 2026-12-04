@@ -13,9 +13,9 @@
 | 层级 / 模块 | 选型（2026 稳定大版本） | 一句话理由（现代性 + 可靠性依据） | 省掉的自造轮子代码 |
 |---|---|---|---|
 | Web 框架与 SSE | `axum 0.8` + `tower-http 0.7` + `axum-extra 0.12` | Tokio 官方生态标准，原生支持 `axum::serve(...).with_graceful_shutdown(...)`、`Sse` `KeepAlive` 心跳（默认 15s）与类型化 `CookieJar` | 手写 HTTP 路由分发、SSE 定时心跳帧协程、Graceful Shutdown 排空与 `Set-Cookie` 属性拼接 |
-| SQLite 持久化与迁移 | `sqlx 0.9`（`sqlite`, `runtime-tokio`, `migrate`） | 纯异步编译期/运行期 SQL 校验，`SqliteConnectOptions` 原生支持 `WAL`、`busy_timeout(5s)`、`synchronous(NORMAL)`、`foreign_keys(true)` 四联配置及内嵌迁移 | 手写 schema 版本表与迁移器、手工管理连接生命周期及 SQL 参数防注入绑定 |
-| 上游流式代理客户端 | `reqwest 0.13`（`rustls-no-provider` + `rustls` `ring`, `stream`, `json`）+ `eventsource-stream 0.2` | Rust 事实标准异步 HTTP 客户端，纯 Rust/MSVC TLS 免系统 OpenSSL 与 `cmake`/`nasm` 依赖，支持字节流零拷贝透传与取消传播 | 手搓 chunked 传输解码、跨行断包 SSE 帧拼接器与连接池复用 |
-| 速率限流（子 Key RPM） | `governor 0.10` | 工业级 GCRA 无锁内存限流器，原生支持 `DefaultKeyedRateLimiter` 按子 Key ID 独立限速并返回精确等待时长 | 手写易出现并发竞态与内存泄漏的滑动窗口 / 令牌桶定时器 |
+| SQLite 持久化与迁移 | `sqlx 0.9`（`runtime-tokio`, `sqlite`, `migrate`） | 纯异步多读单写双连接池、四联 `PRAGMA`（`WAL`、`busy_timeout(5s)`、`synchronous(NORMAL)`、`foreign_keys(true)`）与内嵌顺序迁移，配合真实内存 SQLite 红绿集成测试锁死 SQL 正确性（零编译期 `.db` / `.sqlx` 耦合） | 手写 schema 版本表与迁移器、手工管理连接生命周期及 SQL 参数防注入绑定 |
+| 上游流式代理客户端 | `reqwest 0.13`（`rustls-no-provider` + `rustls` `ring`, `stream`, `json`） | 纯 Rust TLS 异步 HTTP 客户端（免系统 OpenSSL 与 `cmake`/`nasm` 依赖），连接池复用、连接层 `SsrfSafeDnsResolver` 防重绑定，配合零拷贝 `Bytes` 透传与 `256 KiB` 有界单行 SSE 扫描器（防无换行超长帧 OOM） | 手搓 chunked 传输解码、HTTP/2 多路连接池管理与取消传播 |
+| 速率限流（子 Key RPM） | `governor 0.10` | 基于工业级 `governor` GCRA 原语构建按子 Key 独立动态配额桶（支持 `1..=10000` RPM 在线热更新与 `10,000` 桶容量淘汰上限，返回精确 `Retry-After` 等待秒数） | 手写易出现并发竞态与内存泄漏的动态配额令牌桶算法 |
 | 密码学与凭证保护 | `argon2 0.6` + `aes-gcm 0.11` + `sha2 0.11` + `rand 0.9` | RustCrypto 官方审计套件，分别负责用户密码 Argon2id 哈希、上游真实 Key AES-256-GCM 认证加密及子 Key SHA-256 摘要 | 自研脆弱加盐哈希、缺乏完整性校验的分组加密与弱随机令牌生成 |
 | 配置校验与静态内嵌 | `clap 4.6`（`derive`, `env`）+ `rust-embed 8.14` + `mime_guess 2` | 单一结构体同时声明 CLI 参数与环境变量强类型解析；编译期将 `web/dist/` 内嵌进二进制并在开发态直读磁盘 | 散落各处的 `std::env::var` 解析样板、手写静态文件打包脚本与 MIME 映射表 |
 | 结构化可观测性 | `tracing 0.1` + `tracing-subscriber 0.3`（`env-filter`, `json`） | 异步 Span 上下文追踪标准，轻松注入 `requestId` 并集中拦截脱敏字段 | 手搓异步上下文日志前缀拼接 |
@@ -28,7 +28,7 @@
 | 无障碍交互原语与图标 | `shadcn/ui`（CLI v4 `--base radix`）+ `lucide-react` | 与 `sunset-paper-ui` 的 Radix 重绘配方 100% 字节级兼容，自带焦点陷阱、键盘导航与 ARIA 语义 | 手搓 Dialog/Sheet/Select/Command 焦点管理、遮罩滚动锁与无障碍键盘交互 |
 | 服务端缓存与轮询治理 | `@tanstack/react-query v5` | 原生落实 L1 共享缓存切页 `0ms`、`refetchOnWindowFocus: false`、后台标签页暂停轮询与按 ID 局部乐观更新 | 手搓全局 Store 请求去重、轮询定时器启停与过期缓存失效逻辑 |
 | 同步路由与 URL 状态 | `@tanstack/react-router v1`（代码定义静态路由树） | 100% 类型安全 `<Link>` 与 URL `SearchParams` 解析，代码静态直引天然杜绝动态 chunk 破坏严格 CSP Nonce | 手写 `history.pushState` 监听与易失步的 URL 查询串解析器（免额外引入 `nuqs`） |
-| 表单与协议校验 | `react-hook-form v7` + `zod v4` + `@hookform/resolvers` | 高性能非受控脏表单追踪（`isDirty` 精准驱动 L2 脏表单三联反馈），前后端/Mock 共用严谨 Schema | 手写逐字段 `onChange` 校验状态机、脏值深比较与错误文案聚合 |
+| 表单与协议校验 | `react-hook-form v7` + 零外部依赖纯函数校验器 | `react-hook-form v7` 非受控脏字段追踪（精准驱动 L2 脏表单三联反馈与 `412` 冲突恢复）+ 零外部依赖纯函数校验与 9 位小数纳美元字符串定点解析器 | 手写逐字段 `onChange` 校验状态机、脏值深比较与冗余重型 Schema 运行时开销 |
 | 图表与像素母题 | `sunset-paper-ui` 内置纯 SVG 像素母题（`SunsetPixelMeter` + 像素柱状图） | 零重型第三方图表体积开销、零 `eval`/内联样式违规，100% 契合整数网格像素视觉与 1Hz 零重排更新 | 省去引入 `> 150KB` 重型图表库及其在严格 CSP 下的样式适配胶水 |
 | 单元、契约与真机 QA | `Vitest` + Vite `configureServer` 有状态中间件 + `@playwright/test` + `@axe-core/playwright` | 严格 CSP 禁 Service Worker 场景下，Vite 开发中间件与 Vitest 共享同一套有状态 Mock 处理器；Playwright + Axe 覆盖双主题双视口 6 态终验 | 手搓污染业务代码的 `window.fetch` 猴子补丁与人工肉眼回归截图 |
 

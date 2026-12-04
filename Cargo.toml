@@ -2,6 +2,7 @@
 name = "pilot-gate"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -22,7 +23,6 @@ axum-extra = { version = "0.12", features = ["cookie"] }
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
-eventsource-stream = "0.2"
 futures-util = "0.3"
 governor = "0.10"
 hex = "0.4"
@@ -35,10 +35,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "derive", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
 subtle = "2.6"
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["trace", "request-id", "util", "sensitive-headers", "cors"] }
 tracing = "0.1"

@@ -3,9 +3,11 @@ export {
   type AuthErrorPresentation,
   type AuthFormMode,
   extractAuthErrorPresentation,
-  loginFormSchema,
+  loginFormResolver,
   type LoginFormValues,
   normalizeInviteCode,
-  registerFormSchema,
+  registerFormResolver,
   type RegisterFormValues,
+  validateLoginValues,
+  validateRegisterValues,
 } from "./authSchemas";

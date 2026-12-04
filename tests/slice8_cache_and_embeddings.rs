@@ -1,7 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::borrow::Cow;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -142,12 +140,11 @@ async fn spawn_slice8_harness(
 
 #[tokio::test]
 async fn migration_0002_upgrades_populated_0001_database_losslessly_with_zero_fk_errors() {
-    static ALL_MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
     let db = DbPools::connect("sqlite::memory:").await.unwrap();
 
     // 1. Apply ONLY 0001_init_schema.sql first
-    let mut v1_only = sqlx::migrate!("./migrations");
-    v1_only.migrations = Cow::Borrowed(&ALL_MIGRATIONS.migrations[..1]);
+    let mut v1_only = pilot_gate::shared::db::embedded_migrator();
+    v1_only.migrations.to_mut().truncate(1);
     v1_only.run(&db.writer).await.unwrap();
 
     // 2. Insert legacy v0.1 rows across users, channels, model_pricings, and usage_logs

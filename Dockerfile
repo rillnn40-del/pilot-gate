@@ -15,7 +15,7 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Compile pure-Rust (`rustls` + `sqlx` + `rust-embed`) single binary
 # ==============================================================================
-FROM rust:bookworm AS rust-builder
+FROM rust:1.100-bookworm AS rust-builder
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./

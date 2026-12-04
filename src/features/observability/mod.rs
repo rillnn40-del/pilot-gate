@@ -5,8 +5,6 @@ mod domain;
 mod http;
 mod repo;
 
-use tokio_stream as _;
-
 pub use domain::{
     ListLogsResponse, LiveEventDto, LiveMetaEvent, LiveTickEvent, LiveTrafficBucketDto,
     LiveTrafficHub, UsageLogDto, WalletBucketDto,

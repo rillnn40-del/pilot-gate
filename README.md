@@ -10,6 +10,7 @@ Pilot Gate 将高性能数据面代理（`/v1/*`）与严格安全隔离的租�
 
 - **单二进制零依赖交付**：基于 `rust-embed` 内嵌 Vite 8（Rolldown）单包前端资源，纯 Rust `rustls`（`ring`）TLS 栈实现零 OpenSSL 动态库依赖，可直接放入 `distroless:nonroot` 容器运行。
 - **定点整数向上取整账本（Zero-Float Billing）**：全链路金额以 `i64` 纳美元（`1 USD = 1_000_000_000 nano-USD`）存储，单次计费按 `i128` 算术 `ceil(tokens * price_per_1m / 1_000_000)` 向上取整（付费模型最低扣 `1 nano-USD`），彻底杜绝 `f64` 精度漂移与 `1-Token` 零费率白嫖漏洞。
+- **Prompt Caching 命中折扣计费与多端点兼容**：自动识别上游返回的缓存命中指标（兼容 OpenAI `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens` 与聚合网关 `cache_read_input_tokens`），将未命中与缓存命中输入拆分后独立向上取整计价，杜绝重复扣费；原生支持 **`POST /v1/embeddings`** 向量化转发与计费，并提供渠道级 **`injectIncludeUsage`** 兼容开关（非标上游拒收 `stream_options` 时可按渠道关闭并自动回落 UTF-8 字节数估算计费）。
 - **在途并发闸门与软水位防透支（In-Flight Guard）**：内存态 `UserInFlightLimiter` 同时守护单租户最大并发流上限与在途余额/子 Key 配额软水位预留，保留小余额单发可用性的同时阻断恶意并发长流透支。
 - **SQLite 多读单写双池与零慢 I/O 事务**：自动启用 `WAL + busy_timeout(5000) + synchronous(NORMAL) + foreign_keys(ON)`；读请求走 `query_only=ON` 多连接池，写事务走 `max_connections(1)` 单写池 + `< 5ms` `BEGIN IMMEDIATE`，网络转发与 Argon2id 哈希严格隔离在事务锁之外。
 - **高可用号池与首包前故障切换（Pre-TTFT Failover）**：支持多渠道优先级分层、加权轮询（SWRR）与多上游 API Key 号池轮转；首包（TTFT）刷出前遇到 `429 / 5xx` 或连接超时自动跨号池/跨渠道重试并标记指数退避冷却。
@@ -24,7 +25,7 @@ Pilot Gate 将高性能数据面代理（`/v1/*`）与严格安全隔离的租�
 
 为保持深模块的高可靠性与可维护性，Pilot Gate **刻意不做**以下事情：
 
-1. **不做跨厂商有损 AST 协议互转巨无霸**：数据面专注标准 OpenAI 兼容协议（如 `/v1/models`、`/v1/chat/completions`），不内置 Anthropic `/v1/messages` 或 Google Gemini 原生格式与 OpenAI 流式协议之间的复杂有损翻译。
+1. **不做跨厂商有损 AST 协议互转巨无霸**：数据面专注标准 OpenAI 兼容协议（`/v1/models`、`/v1/chat/completions` 与 `/v1/embeddings`），不内置 Anthropic `/v1/messages` 或 Google Gemini 原生格式与 OpenAI 流式协议之间的复杂有损翻译。
 2. **绝不落盘用户 Prompt 与补全正文**：`usage_logs` 表与管理端 1Hz 实时监控流仅记录脱敏元数据（耗时、TTFT、Token 数、纳美元扣费与状态码），在数据库 Schema 层面杜绝隐私内容泄露；后台维护协程仅按保留期小批清理过期 `sessions` 与超期 `usage_logs`，**永久保留 `wallet_ledger` 财务流水链**。
 3. **不绑定重型商业支付网关**：租户额度充值通过管理员签发一次性兑换码（`RDM-XXXX-XXXX`）或后台调额闭环，保持私有化与团队内部署零合规包袱。
 

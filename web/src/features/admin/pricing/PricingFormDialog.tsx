@@ -36,68 +36,61 @@ export interface PricingFormDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-export function PricingFormDialog({
-  open,
+interface PricingDialogSessionSnapshot {
+  wasOpen: boolean;
+  targetIdentity: string;
+  sessionKey: number;
+  mode: PricingDialogMode;
+  targetPricing: ModelPricingDto | null;
+}
+
+interface PricingFormBodyProps {
+  mode: PricingDialogMode;
+  targetPricing: ModelPricingDto | null;
+  existingModelIds: ReadonlySet<string>;
+  isSubmitting: boolean;
+  onSubmittingChange: (submitting: boolean) => void;
+  onOpenChange: (open: boolean) => void;
+}
+
+function PricingFormBody({
   mode,
   targetPricing,
   existingModelIds,
+  isSubmitting,
+  onSubmittingChange,
   onOpenChange,
-}: PricingFormDialogProps) {
+}: PricingFormBodyProps) {
   const queryClient = useQueryClient();
+  const isEditWithTarget = mode === "edit" && targetPricing !== null;
 
-  const [sessionSnapshotKey, setSessionSnapshotKey] = useState("");
-  const [modelId, setModelId] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [inputUsdPer1m, setInputUsdPer1m] = useState(0.15);
-  const [cachedInputUsdDraft, setCachedInputUsdDraft] = useState("");
-  const [outputUsdPer1m, setOutputUsdPer1m] = useState(0.6);
-  const [enabled, setEnabled] = useState(true);
-  const [numericSeed, setNumericSeed] = useState(0);
+  const [modelId, setModelId] = useState(() =>
+    isEditWithTarget ? targetPricing.modelId : "",
+  );
+  const [displayName, setDisplayName] = useState(() =>
+    isEditWithTarget ? targetPricing.displayName : "",
+  );
+  const [inputUsdPer1m, setInputUsdPer1m] = useState(() =>
+    isEditWithTarget ? nanoToUsdInputNumber(targetPricing.inputNanoPer1m) : 0.15,
+  );
+  const [cachedInputUsdDraft, setCachedInputUsdDraft] = useState(() =>
+    isEditWithTarget && targetPricing.cachedInputNanoPer1m !== null
+      ? nanoToUsdInputString(targetPricing.cachedInputNanoPer1m)
+      : "",
+  );
+  const [outputUsdPer1m, setOutputUsdPer1m] = useState(() =>
+    isEditWithTarget ? nanoToUsdInputNumber(targetPricing.outputNanoPer1m) : 0.6,
+  );
+  const [enabled, setEnabled] = useState(() =>
+    isEditWithTarget ? targetPricing.enabled : true,
+  );
 
   const [modelIdError, setModelIdError] = useState<string | null>(null);
   const [displayNameError, setDisplayNameError] = useState<string | null>(null);
   const [priceError, setPriceError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const inputPriceRef = useRef<NumericDraftHandle>(null);
   const outputPriceRef = useRef<NumericDraftHandle>(null);
-
-  // L1 浮层退场保活：仅在弹窗从关闭转为打开或切换编辑目标时初始化状态，退场 200ms 内绝不清空
-  const activeKey = open
-    ? `${mode}:${mode === "edit" ? (targetPricing?.modelId ?? "") : "new"}`
-    : sessionSnapshotKey;
-
-  if (open && activeKey !== sessionSnapshotKey) {
-    setSessionSnapshotKey(activeKey);
-    if (mode === "edit" && targetPricing) {
-      setModelId(targetPricing.modelId);
-      setDisplayName(targetPricing.displayName);
-      setInputUsdPer1m(nanoToUsdInputNumber(targetPricing.inputNanoPer1m));
-      setCachedInputUsdDraft(
-        targetPricing.cachedInputNanoPer1m !== null
-          ? nanoToUsdInputString(targetPricing.cachedInputNanoPer1m)
-          : "",
-      );
-      setOutputUsdPer1m(nanoToUsdInputNumber(targetPricing.outputNanoPer1m));
-      setEnabled(targetPricing.enabled);
-    } else {
-      setModelId("");
-      setDisplayName("");
-      setInputUsdPer1m(0.15);
-      setCachedInputUsdDraft("");
-      setOutputUsdPer1m(0.6);
-      setEnabled(true);
-    }
-    setModelIdError(null);
-    setDisplayNameError(null);
-    setPriceError(null);
-    setNumericSeed((s) => s + 1);
-  }
-
-  if (!open && sessionSnapshotKey !== "") {
-    // 仅重置触发哨兵，保留字段快照供 200ms 关闭动画平滑渲染
-    setSessionSnapshotKey("");
-  }
 
   const previewInputNano = parseUsdDraftToNano(inputUsdPer1m) ?? 0;
   const trimmedCachedDraft = cachedInputUsdDraft.trim();
@@ -165,7 +158,7 @@ export function PricingFormDialog({
       return;
     }
 
-    setIsSubmitting(true);
+    onSubmittingChange(true);
     try {
       const res = await upsertAdminPricing(resolvedModelId, {
         displayName: trimmedDisplayName,
@@ -199,9 +192,221 @@ export function PricingFormDialog({
     } catch (err) {
       setPriceError(formatPricingApiError(err, "保存模型定价失败"));
     } finally {
-      setIsSubmitting(false);
+      onSubmittingChange(false);
     }
   };
+
+  return (
+    <>
+      <DialogHeader>
+        <span className="eyebrow">
+          {mode === "create" ? "NEW MODEL PRICING" : "EDIT MODEL PRICING"}
+        </span>
+        <DialogTitle>{mode === "create" ? "新增模型定价" : "编辑模型单价"}</DialogTitle>
+        <DialogDescription>
+          输入每百万 Token 美元单价，提交时经纯字符串定点算术精确折算为整数纳美元（1 USD = 1,000,000,000 nano-USD）。
+        </DialogDescription>
+      </DialogHeader>
+
+      <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
+        {priceError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-lg bg-err-soft p-3 text-xs text-err"
+          >
+            <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span>{priceError}</span>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="pricing-model-id">逻辑模型标识 (modelId)</Label>
+          {mode === "edit" ? (
+            <Input
+              id="pricing-model-id"
+              value={targetPricing?.modelId ?? modelId}
+              readOnly
+              className="bg-sunken font-mono"
+            />
+          ) : (
+            <>
+              <Input
+                id="pricing-model-id"
+                value={modelId}
+                onChange={(e) => {
+                  setModelId(e.target.value);
+                  if (modelIdError) setModelIdError(null);
+                }}
+                placeholder="例如：o3-mini 或 qwen-max"
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono"
+                aria-invalid={Boolean(modelIdError)}
+                aria-describedby={modelIdError ? "pricing-model-id-err" : undefined}
+                disabled={isSubmitting}
+              />
+              {modelIdError && (
+                <p id="pricing-model-id-err" role="alert" className="text-xs text-err">
+                  {modelIdError}
+                </p>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="pricing-display-name">显示名称</Label>
+          <Input
+            id="pricing-display-name"
+            value={displayName}
+            onChange={(e) => {
+              setDisplayName(e.target.value);
+              if (displayNameError) setDisplayNameError(null);
+            }}
+            placeholder="例如：OpenAI o3-mini"
+            aria-invalid={Boolean(displayNameError)}
+            aria-describedby={displayNameError ? "pricing-display-name-err" : undefined}
+            disabled={isSubmitting}
+          />
+          {displayNameError && (
+            <p id="pricing-display-name-err" role="alert" className="text-xs text-err">
+              {displayNameError}
+            </p>
+          )}
+        </div>
+
+        <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="pricing-input-usd">输入单价 (USD / 1M Tokens)</Label>
+            <NumericDraftInput
+              ref={inputPriceRef}
+              id="pricing-input-usd"
+              value={inputUsdPer1m}
+              min={0}
+              max={1_000_000}
+              integer={false}
+              maxDecimals={9}
+              onCommit={setInputUsdPer1m}
+              disabled={isSubmitting}
+            />
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              = {formatInteger(previewInputNano)} nano-USD
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="pricing-output-usd">输出单价 (USD / 1M Tokens)</Label>
+            <NumericDraftInput
+              ref={outputPriceRef}
+              id="pricing-output-usd"
+              value={outputUsdPer1m}
+              min={0}
+              max={1_000_000}
+              integer={false}
+              maxDecimals={9}
+              onCommit={setOutputUsdPer1m}
+              disabled={isSubmitting}
+            />
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              = {formatInteger(previewOutputNano)} nano-USD
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-1.5 sm:col-span-2">
+            <Label htmlFor="pricing-cached-input-usd">缓存命中单价 (USD / 1M，可选)</Label>
+            <Input
+              id="pricing-cached-input-usd"
+              inputMode="decimal"
+              value={cachedInputUsdDraft}
+              onChange={(e) => {
+                setCachedInputUsdDraft(e.target.value);
+                if (priceError) setPriceError(null);
+              }}
+              placeholder="留空则跟随标准输入单价计费（如 0.075）"
+              spellCheck={false}
+              autoComplete="off"
+              className="font-mono tabular-nums"
+              disabled={isSubmitting}
+            />
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {trimmedCachedDraft.length === 0
+                ? "缓存折算: 跟随标准输入单价"
+                : previewCachedNano !== null
+                  ? `缓存折算: ${formatInteger(previewCachedNano)} nano-USD`
+                  : "缓存折算: 待输入合法非负美元单价"}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-3">
+          <div className="min-w-0">
+            <Label htmlFor="pricing-enabled-switch" className="text-foreground">
+              启用该模型并对外暴露
+            </Label>
+            <p className="text-xs text-muted-foreground">
+              关闭后模型将从 /v1/models 与调试台可选列表中下线
+            </p>
+          </div>
+          <Switch
+            id="pricing-enabled-switch"
+            checked={enabled}
+            onCheckedChange={setEnabled}
+            disabled={isSubmitting}
+          />
+        </div>
+
+        <DialogFooter className="pt-1">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={isSubmitting}
+            onClick={() => onOpenChange(false)}
+          >
+            取消
+          </Button>
+          <Button type="submit" variant="primary" loading={isSubmitting}>
+            {isSubmitting ? "正在保存…" : mode === "create" ? "创建模型定价" : "保存定价修改"}
+          </Button>
+        </DialogFooter>
+      </form>
+    </>
+  );
+}
+
+export function PricingFormDialog({
+  open,
+  mode,
+  targetPricing,
+  existingModelIds,
+  onOpenChange,
+}: PricingFormDialogProps) {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const currentIdentity = `${mode}:${mode === "edit" ? (targetPricing?.modelId ?? "") : "new"}`;
+  const [snapshot, setSnapshot] = useState<PricingDialogSessionSnapshot>(() => ({
+    wasOpen: open,
+    targetIdentity: currentIdentity,
+    sessionKey: 1,
+    mode,
+    targetPricing,
+  }));
+
+  // L1 浮层退场快照壳：仅在弹窗由关闭转打开、或打开期间切换编辑目标时递增 sessionKey 干净挂载内层表单；
+  // 关闭时保持上一次 sessionKey 与快照不变，确保 200ms 退场过渡期间内容稳驻不闪空。
+  if (open && (!snapshot.wasOpen || snapshot.targetIdentity !== currentIdentity)) {
+    setSnapshot({
+      wasOpen: true,
+      targetIdentity: currentIdentity,
+      sessionKey: snapshot.sessionKey + 1,
+      mode,
+      targetPricing,
+    });
+  } else if (!open && snapshot.wasOpen) {
+    setSnapshot({
+      ...snapshot,
+      wasOpen: false,
+    });
+  }
 
   return (
     <Dialog
@@ -211,179 +416,15 @@ export function PricingFormDialog({
       }}
     >
       <DialogContent lockClose={isSubmitting} className="sm:max-w-lg">
-        <DialogHeader>
-          <span className="eyebrow">
-            {mode === "create" ? "NEW MODEL PRICING" : "EDIT MODEL PRICING"}
-          </span>
-          <DialogTitle>{mode === "create" ? "新增模型定价" : "编辑模型单价"}</DialogTitle>
-          <DialogDescription>
-            输入每百万 Token 美元单价，提交时经纯字符串定点算术精确折算为整数纳美元（1 USD = 1,000,000,000 nano-USD）。
-          </DialogDescription>
-        </DialogHeader>
-
-        <form onSubmit={(e) => void handleSubmit(e)} className="grid gap-4">
-          {priceError && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-lg bg-err-soft p-3 text-xs text-err"
-            >
-              <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span>{priceError}</span>
-            </div>
-          )}
-
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="pricing-model-id">逻辑模型标识 (modelId)</Label>
-            {mode === "edit" ? (
-              <Input
-                id="pricing-model-id"
-                value={targetPricing?.modelId ?? modelId}
-                readOnly
-                className="bg-sunken font-mono"
-              />
-            ) : (
-              <>
-                <Input
-                  id="pricing-model-id"
-                  value={modelId}
-                  onChange={(e) => {
-                    setModelId(e.target.value);
-                    if (modelIdError) setModelIdError(null);
-                  }}
-                  placeholder="例如：o3-mini 或 qwen-max"
-                  spellCheck={false}
-                  autoComplete="off"
-                  className="font-mono"
-                  aria-invalid={Boolean(modelIdError)}
-                  aria-describedby={modelIdError ? "pricing-model-id-err" : undefined}
-                  disabled={isSubmitting}
-                />
-                {modelIdError && (
-                  <p id="pricing-model-id-err" role="alert" className="text-xs text-err">
-                    {modelIdError}
-                  </p>
-                )}
-              </>
-            )}
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="pricing-display-name">显示名称</Label>
-            <Input
-              id="pricing-display-name"
-              value={displayName}
-              onChange={(e) => {
-                setDisplayName(e.target.value);
-                if (displayNameError) setDisplayNameError(null);
-              }}
-              placeholder="例如：OpenAI o3-mini"
-              aria-invalid={Boolean(displayNameError)}
-              aria-describedby={displayNameError ? "pricing-display-name-err" : undefined}
-              disabled={isSubmitting}
-            />
-            {displayNameError && (
-              <p id="pricing-display-name-err" role="alert" className="text-xs text-err">
-                {displayNameError}
-              </p>
-            )}
-          </div>
-
-          <div className="grid gap-3.5 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="pricing-input-usd">输入单价 (USD / 1M Tokens)</Label>
-              <NumericDraftInput
-                key={`in-${numericSeed}`}
-                ref={inputPriceRef}
-                id="pricing-input-usd"
-                value={inputUsdPer1m}
-                min={0}
-                max={1_000_000}
-                integer={false}
-                maxDecimals={9}
-                onCommit={setInputUsdPer1m}
-                disabled={isSubmitting}
-              />
-              <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                = {formatInteger(previewInputNano)} nano-USD
-              </span>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="pricing-output-usd">输出单价 (USD / 1M Tokens)</Label>
-              <NumericDraftInput
-                key={`out-${numericSeed}`}
-                ref={outputPriceRef}
-                id="pricing-output-usd"
-                value={outputUsdPer1m}
-                min={0}
-                max={1_000_000}
-                integer={false}
-                maxDecimals={9}
-                onCommit={setOutputUsdPer1m}
-                disabled={isSubmitting}
-              />
-              <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                = {formatInteger(previewOutputNano)} nano-USD
-              </span>
-            </div>
-
-            <div className="flex flex-col gap-1.5 sm:col-span-2">
-              <Label htmlFor="pricing-cached-input-usd">缓存命中单价 (USD / 1M，可选)</Label>
-              <Input
-                id="pricing-cached-input-usd"
-                inputMode="decimal"
-                value={cachedInputUsdDraft}
-                onChange={(e) => {
-                  setCachedInputUsdDraft(e.target.value);
-                  if (priceError) setPriceError(null);
-                }}
-                placeholder="留空则跟随标准输入单价计费（如 0.075）"
-                spellCheck={false}
-                autoComplete="off"
-                className="font-mono tabular-nums"
-                disabled={isSubmitting}
-              />
-              <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                {trimmedCachedDraft.length === 0
-                  ? "缓存折算: 跟随标准输入单价"
-                  : previewCachedNano !== null
-                    ? `缓存折算: ${formatInteger(previewCachedNano)} nano-USD`
-                    : "缓存折算: 待输入合法非负美元单价"}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3.5 py-3">
-            <div className="min-w-0">
-              <Label htmlFor="pricing-enabled-switch" className="text-foreground">
-                启用该模型并对外暴露
-              </Label>
-              <p className="text-xs text-muted-foreground">
-                关闭后模型将从 /v1/models 与调试台可选列表中下线
-              </p>
-            </div>
-            <Switch
-              id="pricing-enabled-switch"
-              checked={enabled}
-              onCheckedChange={setEnabled}
-              disabled={isSubmitting}
-            />
-          </div>
-
-          <DialogFooter className="pt-1">
-            <Button
-              type="button"
-              variant="outline"
-              disabled={isSubmitting}
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type="submit" variant="primary" loading={isSubmitting}>
-              {isSubmitting ? "正在保存…" : mode === "create" ? "创建模型定价" : "保存定价修改"}
-            </Button>
-          </DialogFooter>
-        </form>
+        <PricingFormBody
+          key={snapshot.sessionKey}
+          mode={snapshot.mode}
+          targetPricing={snapshot.targetPricing}
+          existingModelIds={existingModelIds}
+          isSubmitting={isSubmitting}
+          onSubmittingChange={setIsSubmitting}
+          onOpenChange={onOpenChange}
+        />
       </DialogContent>
     </Dialog>
   );

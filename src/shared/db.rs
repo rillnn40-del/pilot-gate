@@ -59,7 +59,7 @@ impl DbPools {
     }
 
     pub async fn run_migrations(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        sqlx::migrate!("./migrations").run(&self.writer).await
+        embedded_migrator().run(&self.writer).await
     }
 
     pub async fn begin_immediate(&self) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
@@ -78,6 +78,35 @@ impl DbPools {
             self.writer.close().await;
         }
         Ok(())
+    }
+}
+
+pub fn embedded_migrator() -> sqlx::migrate::Migrator {
+    use std::borrow::Cow;
+
+    use sqlx::SqlStr;
+    use sqlx::migrate::{Migration, MigrationType, Migrator};
+
+    Migrator {
+        migrations: Cow::Owned(vec![
+            Migration::new(
+                1,
+                Cow::Borrowed("init schema"),
+                MigrationType::Simple,
+                SqlStr::from_static(include_str!("../../migrations/0001_init_schema.sql")),
+                false,
+            ),
+            Migration::new(
+                2,
+                Cow::Borrowed("slice8 cache pricing and channel caps"),
+                MigrationType::Simple,
+                SqlStr::from_static(include_str!(
+                    "../../migrations/0002_slice8_cache_pricing_and_channel_caps.sql"
+                )),
+                false,
+            ),
+        ]),
+        ..Migrator::DEFAULT
     }
 }
 
@@ -294,5 +323,25 @@ mod tests {
                 .unwrap();
         assert!(count >= 10);
         pools.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_migrator_matches_directory_source_checksums_and_descriptions() {
+        let dir_migrator = sqlx::migrate::Migrator::new(std::path::Path::new("./migrations"))
+            .await
+            .unwrap();
+        let embedded = embedded_migrator();
+        assert_eq!(embedded.migrations.len(), dir_migrator.migrations.len());
+        for (emb, disk) in embedded
+            .migrations
+            .iter()
+            .zip(dir_migrator.migrations.iter())
+        {
+            assert_eq!(emb.version, disk.version);
+            assert_eq!(emb.description, disk.description);
+            assert_eq!(emb.migration_type, disk.migration_type);
+            assert_eq!(emb.no_tx, disk.no_tx);
+            assert_eq!(emb.checksum, disk.checksum);
+        }
     }
 }
