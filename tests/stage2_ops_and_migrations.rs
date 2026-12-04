@@ -256,14 +256,14 @@ async fn migration_0003_upgrades_v2_db_losslessly_and_dev_seeds_modern_plus_lega
         .map(|p| p["modelId"].as_str().unwrap())
         .collect();
     for required in [
-        "gpt-4o-mini",
-        "gpt-4o",
-        "deepseek-v3",
-        "claude-3-7-sonnet",
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "claude-sonnet-4-6",
-        "deepseek-r1",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "text-embedding-3-small",
     ] {
         assert!(
             model_ids.contains(&required),

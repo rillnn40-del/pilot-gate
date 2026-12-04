@@ -169,7 +169,7 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
         name: "CI Pipeline Key",
         rpmLimit: 120,
         quotaLimitNanoUsd: 5_000_000_000,
-        allowedModels: ["gpt-4o-mini"],
+        allowedModels: ["gpt-6.2-sol"],
         expiresAtMs: null,
       }),
     });
@@ -436,7 +436,7 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
       },
       body: JSON.stringify({
         virtualKeyId: firstKeyId,
-        model: "gpt-4o-mini",
+        model: "gpt-6.2-sol",
         messages: [{ role: "user", content: "Hello Pilot Gate" }],
         stream: true,
       }),
@@ -566,11 +566,11 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
       (await engine.handleRequest({ method: "GET", url: "/console/api/bootstrap", headers: { host: "127.0.0.1:5173" } })).body,
     ) as BootstrapResponse;
     const csrf = boot.session.csrfToken;
-    expect(boot.availableModels.find((m) => m.modelId === "gpt-4o")?.cachedInputNanoPer1m).toBe(
-      1_250_000_000,
+    expect(boot.availableModels.find((m) => m.modelId === "gpt-6.2-astra")?.cachedInputNanoPer1m).toBe(
+      400_000_000,
     );
     expect(
-      boot.availableModels.find((m) => m.modelId === "claude-3-7-sonnet")?.cachedInputNanoPer1m,
+      boot.availableModels.find((m) => m.modelId === "text-embedding-3-small")?.cachedInputNanoPer1m,
     ).toBeNull();
 
     // 1. 新建渠道支持显式传入 injectIncludeUsage: false，且支持 PATCH 切换
@@ -632,17 +632,17 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
 
     const okPrice = await engine.handleRequest({
       method: "PUT",
-      url: "/console/api/admin/pricings/deepseek-v3",
+      url: "/console/api/admin/pricings/deepseek-v4-flash",
       headers: {
         host: "127.0.0.1:5173",
         "x-csrf-token": csrf,
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        displayName: "DeepSeek V3",
-        inputNanoPer1m: 270_000_000,
-        cachedInputNanoPer1m: 70_000_000,
-        outputNanoPer1m: 1_100_000_000,
+        displayName: "DeepSeek V4 Flash",
+        inputNanoPer1m: 300_000_000,
+        cachedInputNanoPer1m: 6_000_000,
+        outputNanoPer1m: 1_200_000_000,
         enabled: true,
       }),
     });
@@ -650,7 +650,7 @@ describe("mockEngine.ts — 全栈 REST / SSE / 乐观锁 / 安全头与 6 态�
     expect(
       (JSON.parse(okPrice.body) as { pricing: { cachedInputNanoPer1m: number | null } }).pricing
         .cachedInputNanoPer1m,
-    ).toBe(70_000_000);
+    ).toBe(6_000_000);
   });
 
   it("支持 v0.3 运维接口：本人改密、重置租户密码、券码作废防核销、渠道协议测活与有界租户汇总", async () => {

@@ -79,7 +79,7 @@ export function OverlaysSection({
   const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetSnapshot] = useState({
     requestId: "req_01j9x8k018",
-    model: "gpt-4o-mini",
+    model: "gpt-6.2-sol",
     keyMask: "sk-pilot-7f...9c1d",
     channelName: "OpenAI US-East 主力池",
     ttftMs: 115,

@@ -24,8 +24,8 @@ import { SectionHeading } from "./showcaseShared";
 export function ControlsFormsSection() {
   const [keyName, setKeyName] = useState("主力研发网关 Key");
   const [rpmLimit, setRpmLimit] = useState(240);
-  const [selectedModel, setSelectedModel] = useState("gpt-4o-mini");
-  const [searchQuery, setSearchQuery] = useState("gpt-4o ");
+  const [selectedModel, setSelectedModel] = useState("gpt-6.2-sol");
+  const [searchQuery, setSearchQuery] = useState("gpt-6.2 ");
   const [secretDraft, setSecretDraft] = useState("sk-proj-demo-secret-key-9981");
   const [noteText, setNoteText] = useState("仅允许研发测试集群调用，单日预算上限 $10.00。");
   const [streamEnabled, setStreamEnabled] = useState(true);
@@ -245,10 +245,10 @@ export function ControlsFormsSection() {
                   <SelectValue placeholder="选择模型" />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="gpt-4o">GPT-4o ($2.50 / $10.00)</SelectItem>
-                  <SelectItem value="gpt-4o-mini">GPT-4o mini ($0.15 / $0.60)</SelectItem>
-                  <SelectItem value="claude-3-7-sonnet">Claude 3.7 Sonnet ($3.00 / $15.00)</SelectItem>
-                  <SelectItem value="deepseek-r1">DeepSeek R1 ($0.55 / $2.19)</SelectItem>
+                  <SelectItem value="gpt-6.2-astra">GPT-6.2 Astra ($8.00 / $40.00)</SelectItem>
+                  <SelectItem value="gpt-6.2-sol">GPT-6.2 Sol ($2.00 / $10.00)</SelectItem>
+                  <SelectItem value="claude-opus-5-5">Claude Opus 5.5 ($4.00 / $20.00)</SelectItem>
+                  <SelectItem value="deepseek-v4-pro">DeepSeek V4 Pro ($1.32 / $3.96)</SelectItem>
                 </SelectContent>
               </Select>
               <span className="text-xs text-muted-foreground">选中项采用品牌文字色对勾</span>

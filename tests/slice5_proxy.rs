@@ -268,7 +268,7 @@ async fn get_v1_models_enforces_bearer_only_auth_account_status_and_allowlist_in
     let (_unrestricted_id, unrestricted_key) =
         create_subkey(&h, "All Models", 60, None, vec![]).await;
     let (restricted_id, restricted_key) =
-        create_subkey(&h, "Mini Only", 60, None, vec!["gpt-4o-mini"]).await;
+        create_subkey(&h, "Mini Only", 60, None, vec!["gpt-6.2-sol"]).await;
 
     // 1. Cookie without Bearer token MUST be rejected with 401 invalid_api_key
     let cookie_only_resp = h
@@ -325,8 +325,8 @@ async fn get_v1_models_enforces_bearer_only_auth_account_status_and_allowlist_in
             m["id"].as_str().unwrap()
         })
         .collect();
-    assert!(all_ids.contains(&"gpt-4o-mini"));
-    assert!(all_ids.contains(&"gpt-4o"));
+    assert!(all_ids.contains(&"gpt-6.2-sol"));
+    assert!(all_ids.contains(&"gpt-6.2-astra"));
 
     // 3. Restricted key sees ONLY intersection of allowlist and routable models
     let res_resp = h
@@ -351,7 +351,7 @@ async fn get_v1_models_enforces_bearer_only_auth_account_status_and_allowlist_in
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(res_ids, vec!["gpt-4o-mini"]);
+    assert_eq!(res_ids, vec!["gpt-6.2-sol"]);
 
     // 4. Disabled key -> 401 invalid_api_key
     let (patch_status, _) = console_json(
@@ -428,11 +428,11 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
     let (p_status, _) = console_json(
         &h.app,
         Method::PUT,
-        "/console/api/admin/pricings/gpt-4o-mini",
+        "/console/api/admin/pricings/gpt-6.2-sol",
         &h.admin_cookie,
         &h.admin_csrf,
         Some(json!({
-            "displayName": "GPT-4o mini",
+            "displayName": "GPT-6.2 Sol",
             "inputNanoPer1m": 150_000_000_i64,
             "outputNanoPer1m": 600_000_000_i64,
             "enabled": true
@@ -454,7 +454,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
         .await
         .unwrap();
 
-    let (_vk_id, api_key) = create_subkey(&h, "ADR02 Key", 2, None, vec!["gpt-4o-mini"]).await;
+    let (_vk_id, api_key) = create_subkey(&h, "ADR02 Key", 2, None, vec!["gpt-6.2-sol"]).await;
 
     // Disallowed model returns 403 model_not_allowed without consuming balance or RPM
     let forbidden_resp = h
@@ -468,7 +468,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o",
+                        "model": "gpt-6.2-astra",
                         "messages": [{"role": "user", "content": "Forbidden model"}]
                     })
                     .to_string(),
@@ -501,7 +501,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "messages": [{"role": "user", "content": "Hello stream billing!"}]
                     })
@@ -621,7 +621,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Should be blocked by ADR-02"}]
                     })
                     .to_string(),
@@ -659,7 +659,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{"role": "user", "content": "Non-stream hello"}]
                     })
@@ -693,7 +693,7 @@ async fn non_stream_and_stream_completions_settle_ceil_nano_usd_and_enforce_adr0
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Exceed RPM"}]
                     })
                     .to_string(),
@@ -736,7 +736,7 @@ async fn pre_ttft_failover_handles_429_key_pool_rotation_500_cross_channel_fallb
             "priority": 1,
             "weight": 100,
             "timeoutMs": 1000,
-            "modelMap": { "gpt-4o": "gpt-4o-p1-mapped" },
+            "modelMap": { "gpt-6.2-astra": "gpt-6.2-astra-p1-mapped" },
             "initialKeys": [
                 { "label": "P1-Bad429", "secret": "sk-mock-fail429-key1" },
                 { "label": "P1-Bad500", "secret": "sk-mock-fail500-key2" }
@@ -759,7 +759,7 @@ async fn pre_ttft_failover_handles_429_key_pool_rotation_500_cross_channel_fallb
             "baseUrl": "mock://slow?ttft_ms=60",
             "priority": 2,
             "weight": 100,
-            "modelMap": { "gpt-4o": "gpt-4o-p2-backup" },
+            "modelMap": { "gpt-6.2-astra": "gpt-6.2-astra-p2-backup" },
             "initialKeys": [
                 { "label": "P2-Healthy", "secret": "sk-mock-healthy-backup" }
             ]
@@ -782,7 +782,7 @@ async fn pre_ttft_failover_handles_429_key_pool_rotation_500_cross_channel_fallb
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o",
+                        "model": "gpt-6.2-astra",
                         "stream": false,
                         "messages": [{"role": "user", "content": "Test 2-hop failover"}]
                     })
@@ -795,7 +795,7 @@ async fn pre_ttft_failover_handles_429_key_pool_rotation_500_cross_channel_fallb
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["model"], "gpt-4o-p2-backup");
+    assert_eq!(body["model"], "gpt-6.2-astra-p2-backup");
 
     // Verify both P1 keys were placed into cooldown and usage_log recorded failover_attempts = 2 + ttft >= 50ms
     let cooled_count: i64 = sqlx::query_scalar(
@@ -856,7 +856,7 @@ async fn pre_ttft_failover_handles_429_key_pool_rotation_500_cross_channel_fallb
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o",
+                        "model": "gpt-6.2-astra",
                         "stream": true,
                         "messages": [{"role": "user", "content": "All fail"}]
                     })
@@ -911,7 +911,7 @@ async fn adr03_no_usage_and_midstream_drop_never_retry_backup_and_estimate_token
                 "baseUrl": url,
                 "priority": prio,
                 "weight": 100,
-                "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+                "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
                 "initialKeys": [{ "label": "k", "secret": "sk-mock-valid-key-0001" }]
             })),
         )
@@ -931,7 +931,7 @@ async fn adr03_no_usage_and_midstream_drop_never_retry_backup_and_estimate_token
             "baseUrl": "mock://no-usage",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o": "gpt-4o" },
+            "modelMap": { "gpt-6.2-astra": "gpt-6.2-astra" },
             "initialKeys": [{ "label": "k", "secret": "sk-mock-valid-key-0002" }]
         })),
     )
@@ -953,7 +953,7 @@ async fn adr03_no_usage_and_midstream_drop_never_retry_backup_and_estimate_token
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "messages": [{"role": "user", "content": prompt_text}]
                     })
@@ -1008,7 +1008,7 @@ async fn adr03_no_usage_and_midstream_drop_never_retry_backup_and_estimate_token
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o",
+                        "model": "gpt-6.2-astra",
                         "stream": true,
                         "messages": [{"role": "user", "content": prompt_text}]
                     })
@@ -1180,7 +1180,7 @@ async fn real_tcp_axum_upstream_forwarding_client_drop_abort_settlement_and_prod
             "baseUrl": format!("http://{upstream_addr}/v1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "qwen2.5-coder-32b" },
+            "modelMap": { "gpt-6.2-sol": "qwen2.5-coder-32b" },
             "initialKeys": [{ "label": "tcp-k1", "secret": "sk-real-tcp-upstream-secret" }]
         })),
     )
@@ -1201,7 +1201,7 @@ async fn real_tcp_axum_upstream_forwarding_client_drop_abort_settlement_and_prod
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{"role": "user", "content": "Hello real TCP"}]
                     })
@@ -1231,7 +1231,7 @@ async fn real_tcp_axum_upstream_forwarding_client_drop_abort_settlement_and_prod
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "messages": [{"role": "user", "content": "Run SLOW_ABORT_TEST now"}]
                     })
@@ -1311,7 +1311,7 @@ async fn real_tcp_axum_upstream_forwarding_client_drop_abort_settlement_and_prod
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Trigger upstream 500 with echoed key"}]
                     })
                     .to_string(),
@@ -1355,7 +1355,7 @@ async fn real_tcp_axum_upstream_forwarding_client_drop_abort_settlement_and_prod
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Sneaky mock in prod"}]
                     })
                     .to_string(),
@@ -1388,7 +1388,7 @@ async fn midstream_and_inflight_virtual_key_deletion_preserves_billing_ledger_an
             .unwrap();
 
     let (vk_id, api_key) =
-        create_subkey(&h, "Ephemeral Stream Key", 60, None, vec!["gpt-4o-mini"]).await;
+        create_subkey(&h, "Ephemeral Stream Key", 60, None, vec!["gpt-6.2-sol"]).await;
 
     // 1. Start streaming completion; first chunk commits HTTP 200 SSE before rest of stream runs
     let stream_resp = h
@@ -1402,7 +1402,7 @@ async fn midstream_and_inflight_virtual_key_deletion_preserves_billing_ledger_an
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "messages": [{"role": "user", "content": "Delete key midstream test"}]
                     })
@@ -1507,7 +1507,7 @@ async fn midstream_and_inflight_virtual_key_deletion_preserves_billing_ledger_an
             "baseUrl": format!("http://{fail_addr}/v1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "f1", "secret": "sk-slow-fail-secret" }]
         })),
     )
@@ -1515,7 +1515,7 @@ async fn midstream_and_inflight_virtual_key_deletion_preserves_billing_ledger_an
     assert_eq!(st_ch, StatusCode::CREATED);
 
     let (vk_fail_id, api_fail_key) =
-        create_subkey(&h, "Ephemeral Fail Key", 60, None, vec!["gpt-4o-mini"]).await;
+        create_subkey(&h, "Ephemeral Fail Key", 60, None, vec!["gpt-6.2-sol"]).await;
 
     let app_for_req = h.app.clone();
     let proxy_task = tokio::spawn(async move {
@@ -1528,7 +1528,7 @@ async fn midstream_and_inflight_virtual_key_deletion_preserves_billing_ledger_an
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "model": "gpt-4o-mini",
+                            "model": "gpt-6.2-sol",
                             "messages": [{"role": "user", "content": "Trigger slow 500"}]
                         })
                         .to_string(),
@@ -1619,7 +1619,7 @@ async fn upstream_errors_never_leak_non_sk_secrets_or_internal_topology_to_tenan
             "baseUrl": format!("http://{upstream_addr}/v1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gemini-2.5-flash" },
+            "modelMap": { "gpt-6.2-sol": "gemini-2.5-flash" },
             "initialKeys": [{ "label": "gcp-k1", "secret": non_sk_secret }]
         })),
     )
@@ -1629,11 +1629,11 @@ async fn upstream_errors_never_leak_non_sk_secrets_or_internal_topology_to_tenan
     let _ = console_json(
         &h.app,
         Method::PUT,
-        "/console/api/admin/pricings/gpt-4o-mini",
+        "/console/api/admin/pricings/gpt-6.2-sol",
         &h.admin_cookie,
         &h.admin_csrf,
         Some(json!({
-            "displayName": "GPT-4o mini",
+            "displayName": "GPT-6.2 Sol",
             "inputNanoPer1m": 150_000_000_i64,
             "outputNanoPer1m": 600_000_000_i64,
             "enabled": true
@@ -1654,7 +1654,7 @@ async fn upstream_errors_never_leak_non_sk_secrets_or_internal_topology_to_tenan
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Trigger non-sk secret leak"}]
                     })
                     .to_string(),
@@ -1755,7 +1755,7 @@ async fn w2_chat_completions_accepts_3mib_payload_rejects_over_8mib_with_json_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{"role": "user", "content": three_mib_text}]
                     })
@@ -1780,7 +1780,7 @@ async fn w2_chat_completions_accepts_3mib_payload_rejects_over_8mib_with_json_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{"role": "user", "content": over_8mib_text}]
                     })
@@ -1841,7 +1841,7 @@ async fn w2_chat_completions_accepts_3mib_payload_rejects_over_8mib_with_json_41
             "baseUrl": format!("http://{addr}/v1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "h1", "secret": "sk-huge-upstream-secret" }]
         })),
     )
@@ -1859,7 +1859,7 @@ async fn w2_chat_completions_accepts_3mib_payload_rejects_over_8mib_with_json_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{"role": "user", "content": "Trigger 20MiB non-stream response"}]
                     })
@@ -1896,7 +1896,7 @@ async fn w4_midstream_interruption_penalizes_upstream_key_cooldown_and_surfaces_
             "baseUrl": "mock://drop-midstream",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "k1", "secret": "sk-mock-drop-midstream-1" }]
         })),
     )
@@ -1920,7 +1920,7 @@ async fn w4_midstream_interruption_penalizes_upstream_key_cooldown_and_surfaces_
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "messages": [{"role": "user", "content": "Hello midstream failure"}]
                     })
@@ -2015,7 +2015,7 @@ async fn w11_zero_quota_expired_key_concurrent_billing_integrity_and_redirect_ss
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Zero quota probe"}]
                     })
                     .to_string(),
@@ -2048,7 +2048,7 @@ async fn w11_zero_quota_expired_key_concurrent_billing_integrity_and_redirect_ss
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Expired key probe"}]
                     })
                     .to_string(),
@@ -2085,7 +2085,7 @@ async fn w11_zero_quota_expired_key_concurrent_billing_integrity_and_redirect_ss
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             json!({
-                                "model": "gpt-4o-mini",
+                                "model": "gpt-6.2-sol",
                                 "stream": idx % 2 == 0,
                                 "messages": [{"role": "user", "content": format!("Concurrent settlement #{idx}")}]
                             })
@@ -2203,7 +2203,7 @@ async fn w11_zero_quota_expired_key_concurrent_billing_integrity_and_redirect_ss
             "baseUrl": format!("http://{redirect_addr}/v1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "r1", "secret": "sk-redirect-probe-1234" }]
         })),
     )
@@ -2221,7 +2221,7 @@ async fn w11_zero_quota_expired_key_concurrent_billing_integrity_and_redirect_ss
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{"role": "user", "content": "Test 302 redirect block"}]
                     })
                     .to_string(),

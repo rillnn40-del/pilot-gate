@@ -277,10 +277,10 @@ export function SkeletonMotifsSection() {
               <SegmentBar
                 label="模型 Token 消耗占比"
                 segments={[
-                  { id: "m1", label: "gpt-4o-mini", value: 640, formattedValue: "640K", tone: "sun-1" },
-                  { id: "m2", label: "gpt-4o", value: 280, formattedValue: "280K", tone: "sun-3" },
-                  { id: "m3", label: "claude-3-7", value: 120, formattedValue: "120K", tone: "sun-5" },
-                  { id: "m4", label: "deepseek-r1", value: 0, formattedValue: "0", tone: "muted" },
+                  { id: "m1", label: "gpt-6.2-sol", value: 640, formattedValue: "640K", tone: "sun-1" },
+                  { id: "m2", label: "gpt-6.2-astra", value: 280, formattedValue: "280K", tone: "sun-3" },
+                  { id: "m3", label: "claude-opus-5-5", value: 120, formattedValue: "120K", tone: "sun-5" },
+                  { id: "m4", label: "deepseek-v4-pro", value: 0, formattedValue: "0", tone: "muted" },
                 ]}
               />
             </Panel>

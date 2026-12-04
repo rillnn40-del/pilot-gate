@@ -40,7 +40,7 @@ const CURL_TOKENS: readonly CodeToken[] = [
   { kind: "plain", text: " '{" },
   { kind: "key", text: '"model"' },
   { kind: "plain", text: ": " },
-  { kind: "str", text: '"gpt-4o-mini"' },
+  { kind: "str", text: '"gpt-6.2-sol"' },
   { kind: "plain", text: ", " },
   { kind: "key", text: '"stream"' },
   { kind: "plain", text: ": " },

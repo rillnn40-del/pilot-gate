@@ -204,7 +204,7 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
         .await
         .unwrap();
 
-    // Seed one OpenAI channel (gpt-5.4) and one Anthropic channel (claude-sonnet-4-6)
+    // Seed one OpenAI channel (gpt-6.2-astra) and one Anthropic channel (claude-opus-5-5)
     let (st_oa, _) = console_json(
         &h.app,
         Method::POST,
@@ -217,7 +217,7 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
             "upstreamProtocol": "openai",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-5.4": "gpt-5.4-upstream" },
+            "modelMap": { "gpt-6.2-astra": "gpt-6.2-astra-upstream" },
             "initialKeys": [{ "label": "oa1", "secret": "sk-mock-oa-1111" }]
         })),
     )
@@ -236,7 +236,7 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
             "upstreamProtocol": "anthropic",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "claude-sonnet-4-6": "claude-sonnet-4-6-20260514" },
+            "modelMap": { "claude-opus-5-5": "claude-opus-5-5-20261101" },
             "initialKeys": [{ "label": "ant1", "secret": "sk-mock-ant-2222" }]
         })),
     )
@@ -299,11 +299,11 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert!(listed.contains(&"gpt-5.4"));
-    assert!(listed.contains(&"claude-sonnet-4-6"));
+    assert!(listed.contains(&"gpt-6.2-astra"));
+    assert!(listed.contains(&"claude-opus-5-5"));
 
-    // 3. Protocol isolation: /v1/chat/completions with claude-sonnet-4-6 (Anthropic-only) -> 502 OpenAI error;
-    //    /v1/messages with gpt-5.4 (OpenAI-only) -> 502 Anthropic error!
+    // 3. Protocol isolation: /v1/chat/completions with claude-opus-5-5 (Anthropic-only) -> 502 OpenAI error;
+    //    /v1/messages with gpt-6.2-astra (OpenAI-only) -> 502 Anthropic error!
     let cross_oa = h
         .app
         .clone()
@@ -315,7 +315,7 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "claude-sonnet-4-6",
+                        "model": "claude-opus-5-5",
                         "messages": [{ "role": "user", "content": "hi" }]
                     })
                     .to_string(),
@@ -337,7 +337,7 @@ async fn data_plane_supports_x_api_key_cors_headers_and_strict_protocol_channel_
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-5.4",
+                        "model": "gpt-6.2-astra",
                         "max_tokens": 128,
                         "messages": [{ "role": "user", "content": "hi" }]
                     })
@@ -442,14 +442,14 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
             "injectIncludeUsage": true, // Even when true on channel, /v1/responses MUST NOT inject stream_options!
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-5.4": "gpt-5.4-codex" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol-codex" },
             "initialKeys": [{ "label": "k1", "secret": "sk-codex-live-1111" }]
         })),
     )
     .await;
     assert_eq!(st_ch, StatusCode::CREATED);
 
-    let (_vk_id, api_key) = create_subkey(&h, "Codex CLI Key", 60, vec!["gpt-5.4"]).await;
+    let (_vk_id, api_key) = create_subkey(&h, "Codex CLI Key", 60, vec!["gpt-6.2-sol"]).await;
     let bal_before: i64 = sqlx::query_scalar("SELECT balance_nano_usd FROM users WHERE id = ?")
         .bind(&h.demo_id)
         .fetch_one(&h.state.db.reader)
@@ -457,8 +457,8 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
         .unwrap();
 
     // 1. Non-stream POST /v1/responses
-    //    gpt-5.4 pricing: input = $2.50/1M (2_500_000_000), cached = $0.625/1M (625_000_000), output = $10.00/1M (10_000_000_000)
-    //    uncached = 200 * 2500 = 500_000; cached = 800 * 625 = 500_000; output = 200 * 10_000 = 2_000_000 => total = 3_000_000 nano-USD
+    //    gpt-6.2-sol pricing: input = $2.00/1M (2_000_000_000), cached = $0.10/1M (100_000_000), output = $10.00/1M (10_000_000_000)
+    //    uncached = 200 * 2000 = 400_000; cached = 800 * 100 = 80_000; output = 200 * 10_000 = 2_000_000 => total = 2_480_000 nano-USD
     let ns_resp = h
         .app
         .clone()
@@ -470,7 +470,7 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-5.4",
+                        "model": "gpt-6.2-sol",
                         "instructions": "You are Codex.",
                         "input": "Fix main.rs"
                     })
@@ -483,10 +483,10 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
     assert_eq!(ns_resp.status(), StatusCode::OK);
     let ns_json: Value =
         serde_json::from_slice(&ns_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(ns_json["model"], "gpt-5.4-codex");
+    assert_eq!(ns_json["model"], "gpt-6.2-sol-codex");
 
     // 2. Streaming POST /v1/responses (no [DONE], ends on response.completed)
-    //    uncached = 1000 * 2500 = 2_500_000; cached = 1000 * 625 = 625_000; output = 300 * 10_000 = 3_000_000 => total = 6_125_000 nano-USD
+    //    uncached = 1000 * 2000 = 2_000_000; cached = 1000 * 100 = 100_000; output = 300 * 10_000 = 3_000_000 => total = 5_100_000 nano-USD
     let st_resp = h
         .app
         .clone()
@@ -498,7 +498,7 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-5.4",
+                        "model": "gpt-6.2-sol",
                         "stream": true,
                         "input": [{ "role": "user", "content": "Stream patch" }]
                     })
@@ -527,7 +527,7 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
         .fetch_one(&h.state.db.reader)
         .await
         .unwrap();
-    assert_eq!(bal_before - bal_after, 3_000_000 + 6_125_000);
+    assert_eq!(bal_before - bal_after, 2_480_000 + 5_100_000);
 
     let last_log = sqlx::query(
         "SELECT prompt_tokens, cached_tokens, completion_tokens, cost_nano_usd, is_estimated_usage
@@ -539,7 +539,7 @@ async fn openai_v1_responses_never_injects_stream_options_and_settles_stream_and
     assert_eq!(last_log.get::<i64, _>("prompt_tokens"), 2_000);
     assert_eq!(last_log.get::<i64, _>("cached_tokens"), 1_000);
     assert_eq!(last_log.get::<i64, _>("completion_tokens"), 300);
-    assert_eq!(last_log.get::<i64, _>("cost_nano_usd"), 6_125_000);
+    assert_eq!(last_log.get::<i64, _>("cost_nano_usd"), 5_100_000);
     assert_eq!(last_log.get::<i64, _>("is_estimated_usage"), 0);
 
     srv.abort();
@@ -622,12 +622,12 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
         )
         // Relay-style base_url ALREADY ending in `/v1` (`http://127.0.0.1:{port}/relay/v1`)
         // -> gateway joins `/relay/v1/messages/count_tokens` without `/v1/v1`!
-        // Returns 404 when model == "claude-3-7-sonnet" to test graceful token-estimate fallback!
+        // Returns 404 when model == "claude-sonnet-5-5" to test graceful token-estimate fallback!
         .route(
             "/relay/v1/messages/count_tokens",
             post(|body: bytes::Bytes| async move {
                 let req: Value = serde_json::from_slice(&body).unwrap();
-                if req["model"] == "claude-3-7-sonnet" {
+                if req["model"] == "claude-sonnet-5-5" {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 axum::Json(json!({ "input_tokens": 777 })).into_response()
@@ -647,7 +647,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
         .await
         .unwrap();
 
-    // P1 Anthropic channel (root URL without /v1) for claude-sonnet-4-6
+    // P1 Anthropic channel (root URL without /v1) for claude-opus-5-5
     let (st_ch1, _) = console_json(
         &h.app,
         Method::POST,
@@ -660,14 +660,14 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
             "upstreamProtocol": "anthropic",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "claude-sonnet-4-6": "claude-sonnet-4-6-20260514" },
+            "modelMap": { "claude-opus-5-5": "claude-opus-5-5-20261101" },
             "initialKeys": [{ "label": "a1", "secret": "sk-ant-live-secret-7777" }]
         })),
     )
     .await;
     assert_eq!(st_ch1, StatusCode::CREATED);
 
-    // P1 Relay Anthropic channel (already ending in /v1) for count_tokens test on claude-3-7-sonnet & gpt-4o-mini alias
+    // P1 Relay Anthropic channel (already ending in /v1) for count_tokens test
     let (st_ch2, _) = console_json(
         &h.app,
         Method::POST,
@@ -681,8 +681,8 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
             "priority": 2,
             "weight": 100,
             "modelMap": {
-                "claude-sonnet-4-6": "claude-sonnet-4-6",
-                "claude-3-7-sonnet": "claude-3-7-sonnet"
+                "claude-opus-5-5": "claude-opus-5-5",
+                "claude-sonnet-5-5": "claude-sonnet-5-5"
             },
             "initialKeys": [{ "label": "a2", "secret": "sk-ant-relay-secret-8888" }]
         })),
@@ -694,7 +694,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
         &h,
         "Claude Code Key",
         60,
-        vec!["claude-sonnet-4-6", "claude-3-7-sonnet"],
+        vec!["claude-opus-5-5", "claude-sonnet-5-5"],
     )
     .await;
 
@@ -730,7 +730,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-5.4",
+                        "model": "gpt-6.2-astra",
                         "max_tokens": 64,
                         "messages": [{ "role": "user", "content": "hi" }]
                     })
@@ -747,9 +747,9 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
     assert_eq!(forbid_json["error"]["type"], "permission_error");
 
     // 2. Non-stream & Stream POST /v1/messages exact Prompt Caching billing math:
-    //    claude-sonnet-4-6: input=$3.00/1M (3_000_000_000), cached=$0.30/1M (300_000_000), output=$15.00/1M (15_000_000_000)
+    //    claude-opus-5-5: input=$4.00/1M (4_000_000_000), cached=$0.20/1M (200_000_000), output=$20.00/1M (20_000_000_000)
     //    prompt_tokens = 200 + 300 + 1500 = 2000; cached_tokens = 1500; uncached = 500
-    //    cost = (500 * 3000 + 1500 * 300) + (100 * 15000) = 1_950_000 + 1_500_000 = 3_450_000 nano-USD each!
+    //    cost = (500 * 4000 + 1500 * 200) + (100 * 20000) = 2_300_000 + 2_000_000 = 4_300_000 nano-USD each!
     let bal_before: i64 = sqlx::query_scalar("SELECT balance_nano_usd FROM users WHERE id = ?")
         .bind(&h.demo_id)
         .fetch_one(&h.state.db.reader)
@@ -769,7 +769,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "model": "claude-sonnet-4-6",
+                            "model": "claude-opus-5-5",
                             "max_tokens": 1024,
                             "stream": is_stream,
                             "system": "You are Claude Code.",
@@ -791,7 +791,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
         .fetch_one(&h.state.db.reader)
         .await
         .unwrap();
-    assert_eq!(bal_before - bal_after, 3_450_000 * 2);
+    assert_eq!(bal_before - bal_after, 4_300_000 * 2);
 
     let ant_log = sqlx::query(
         "SELECT prompt_tokens, cached_tokens, completion_tokens, cost_nano_usd, is_estimated_usage
@@ -803,11 +803,11 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
     assert_eq!(ant_log.get::<i64, _>("prompt_tokens"), 2_000);
     assert_eq!(ant_log.get::<i64, _>("cached_tokens"), 1_500);
     assert_eq!(ant_log.get::<i64, _>("completion_tokens"), 100);
-    assert_eq!(ant_log.get::<i64, _>("cost_nano_usd"), 3_450_000);
+    assert_eq!(ant_log.get::<i64, _>("cost_nano_usd"), 4_300_000);
     assert_eq!(ant_log.get::<i64, _>("is_estimated_usage"), 0);
 
-    // 3. POST /v1/messages/count_tokens: 404 fallback on P1 -> P2 relay returns 777 on claude-sonnet-4-6;
-    //    and when relay ALSO returns 404 on claude-3-7-sonnet, gracefully falls back to 200 OK estimated input_tokens with ZERO wallet charge!
+    // 3. POST /v1/messages/count_tokens: 404 fallback on P1 -> P2 relay returns 777 on claude-opus-5-5;
+    //    and when relay ALSO returns 404 on claude-sonnet-5-5, gracefully falls back to 200 OK estimated input_tokens with ZERO wallet charge!
     let ct_exact = h
         .app
         .clone()
@@ -819,7 +819,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "claude-sonnet-4-6",
+                        "model": "claude-opus-5-5",
                         "messages": [{ "role": "user", "content": "Count my tokens please" }]
                     })
                     .to_string(),
@@ -844,7 +844,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "claude-3-7-sonnet",
+                        "model": "claude-sonnet-5-5",
                         "messages": [{ "role": "user", "content": "Fallback when relay returns 404" }]
                     })
                     .to_string(),
@@ -887,7 +887,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
             "upstreamProtocol": "anthropic",
             "priority": 1,
             "weight": 100,
-            "modelMap": { "claude-sonnet-4-6": "claude-sonnet-4-6" },
+            "modelMap": { "claude-opus-5-5": "claude-opus-5-5" },
             "initialKeys": [{ "label": "m1", "secret": "sk-ant-mock-1111" }]
         })),
     )
@@ -906,7 +906,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "claude-sonnet-4-6",
+                        "model": "claude-opus-5-5",
                         "max_tokens": 512,
                         "stream": true,
                         "messages": [{ "role": "user", "content": "Trigger midstream drop" }]
@@ -961,7 +961,7 @@ async fn anthropic_v1_messages_and_count_tokens_handle_caching_url_joining_midst
                 .body(Body::from(
                     json!({
                         "rawApiKey": sub_key,
-                        "model": "claude-sonnet-4-6",
+                        "model": "claude-opus-5-5",
                         "stream": true,
                         "messages": [
                             { "role": "system", "content": "Be concise." },

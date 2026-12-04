@@ -383,7 +383,7 @@ async fn logs_keyset_cursor_paginates_across_same_millisecond_without_duplicates
                 request_id: req_id,
                 user_id: &h.demo_id,
                 key_mask: "sk-pilot-aaaa...1111",
-                model: "gpt-4o-mini",
+                model: "gpt-6.2-sol",
                 status_code: 200,
                 cost_nano_usd: 2500,
                 created_at_ms: ts,
@@ -536,7 +536,7 @@ async fn logs_enforces_tenant_isolation_and_escapes_like_wildcards_safely() {
             request_id: "req_admin_only",
             user_id: &h.admin_id,
             key_mask: "sk-pilot-0000...0000",
-            model: "gpt-4o-mini",
+            model: "gpt-6.2-sol",
             status_code: 200,
             cost_nano_usd: 3300,
             created_at_ms: 1_760_000_004_000,
@@ -666,7 +666,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
         "Demo PG Key",
         60,
         None,
-        vec!["deepseek-v3"],
+        vec!["deepseek-v4-pro"],
     )
     .await;
 
@@ -679,7 +679,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
         "Other Tenant Key",
         60,
         None,
-        vec!["deepseek-v3"],
+        vec!["deepseek-v4-pro"],
     )
     .await;
 
@@ -698,7 +698,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
                 .body(Body::from(
                     json!({
                         "virtualKeyId": demo_key_id,
-                        "model": "deepseek-v3",
+                        "model": "deepseek-v4-pro",
                         "messages": [{ "role": "user", "content": "Hello" }]
                     })
                     .to_string(),
@@ -717,7 +717,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
         &h.demo_cookie,
         &h.demo_csrf,
         Some(json!({
-            "model": "deepseek-v3",
+            "model": "deepseek-v4-pro",
             "messages": [{ "role": "user", "content": "Hello" }]
         })),
     )
@@ -734,7 +734,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
         &h.demo_csrf,
         Some(json!({
             "rawApiKey": other_raw_key,
-            "model": "deepseek-v3",
+            "model": "deepseek-v4-pro",
             "messages": [{ "role": "user", "content": "Try using someone else's key" }]
         })),
     )
@@ -751,7 +751,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
         &h.demo_csrf,
         Some(json!({
             "virtualKeyId": other_key_id,
-            "model": "deepseek-v3",
+            "model": "deepseek-v4-pro",
             "messages": [{ "role": "user", "content": "Try using someone else's key ID" }]
         })),
     )
@@ -784,7 +784,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
                 .body(Body::from(
                     json!({
                         "virtualKeyId": demo_key_id,
-                        "model": "deepseek-v3",
+                        "model": "deepseek-v4-pro",
                         "messages": [
                             { "role": "system", "content": "Be concise." },
                             { "role": "user", "content": "SECRET_USER_PROMPT_DO_NOT_LOG_98765" }
@@ -830,7 +830,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
     let meta_json: Value = serde_json::from_str(&frames[0].data).unwrap();
     let req_id = meta_json["requestId"].as_str().unwrap().to_string();
     assert!(!req_id.is_empty());
-    assert_eq!(meta_json["model"], "deepseek-v3");
+    assert_eq!(meta_json["model"], "deepseek-v4-pro");
     assert!(
         meta_json["keyMask"]
             .as_str()
@@ -888,7 +888,7 @@ async fn playground_completions_streams_four_frames_settles_billing_and_blocks_c
                 .body(Body::from(
                     json!({
                         "rawApiKey": demo_raw_key,
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "Disallowed model check" }]
                     })
                     .to_string(),
@@ -936,7 +936,7 @@ async fn admin_live_sse_enforces_rbac_streams_meta_and_realtime_ticks_and_closes
         "Live Traffic Subkey",
         60,
         None,
-        vec!["gpt-4o-mini"],
+        vec!["gpt-6.2-sol"],
     )
     .await;
 
@@ -949,7 +949,7 @@ async fn admin_live_sse_enforces_rbac_streams_meta_and_realtime_ticks_and_closes
             request_id: "req_seed_live_1",
             user_id: &h.demo_id,
             key_mask: "sk-pilot-seed...1111",
-            model: "gpt-4o-mini",
+            model: "gpt-6.2-sol",
             status_code: 200,
             cost_nano_usd: 1_500,
             created_at_ms: seed_ts,
@@ -1048,7 +1048,7 @@ async fn admin_live_sse_enforces_rbac_streams_meta_and_realtime_ticks_and_closes
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "stream": false,
                         "messages": [{ "role": "user", "content": "Ping live traffic monitor" }]
                     })
@@ -1070,7 +1070,7 @@ async fn admin_live_sse_enforces_rbac_streams_meta_and_realtime_ticks_and_closes
             if frame.event == "tick" {
                 let tick_val: Value = serde_json::from_str(&frame.data).unwrap();
                 assert!(tick_val["bucket"]["secondEpoch"].as_i64().unwrap() > 0);
-                if tick_val["latestEvent"]["model"] == "gpt-4o-mini" {
+                if tick_val["latestEvent"]["model"] == "gpt-6.2-sol" {
                     assert_eq!(tick_val["latestEvent"]["statusCode"], 200);
                     assert!(tick_val["bucket"]["requests"].as_i64().unwrap() >= 1);
                     assert!(tick_val["bucket"]["tokens"].as_i64().unwrap() > 0);
@@ -1155,7 +1155,7 @@ async fn playground_sse_client_disconnect_drops_stream_and_settles_client_discon
         "Slow Stream Key",
         60,
         None,
-        vec!["deepseek-v3"],
+        vec!["deepseek-v4-pro"],
     )
     .await;
 
@@ -1179,7 +1179,7 @@ async fn playground_sse_client_disconnect_drops_stream_and_settles_client_discon
                 .body(Body::from(
                     json!({
                         "virtualKeyId": demo_key_id,
-                        "model": "deepseek-v3",
+                        "model": "deepseek-v4-pro",
                         "messages": [{ "role": "user", "content": "Stream slowly then abort" }],
                         "stream": true
                     })

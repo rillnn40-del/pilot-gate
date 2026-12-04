@@ -410,7 +410,7 @@ export function CreateChannelDialog({
                   setDraft((prev) => ({ ...prev, modelMapText: e.target.value }));
                   if (modelMapError) setModelMapError(null);
                 }}
-                placeholder={"gpt-4o = gpt-4o-2024-11-20\ngpt-4o-mini = gpt-4o-mini-2024-07-18"}
+                placeholder={"gpt-6.2-astra = gpt-6.2-astra\nclaude-opus-5-5 = claude-opus-5-5"}
                 spellCheck={false}
                 className="min-h-20 font-mono text-sm"
                 aria-invalid={Boolean(modelMapError)}

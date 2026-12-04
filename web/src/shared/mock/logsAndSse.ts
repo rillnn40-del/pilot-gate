@@ -77,7 +77,7 @@ export function handleLogsAndSseRoutes(
         virtualKeyMask: "sk-pilot-7f...9c1d",
         channelId: "ch_openai_primary",
         channelName: "OpenAI US-East 主力池",
-        model: idx % 2 === 0 ? "gpt-4o-mini" : "claude-3-7-sonnet",
+        model: idx % 2 === 0 ? "gpt-6.2-sol" : "claude-opus-5-5",
         isStream: true,
         statusCode: idx % 15 === 0 ? 502 : 200,
         errorCode: idx % 15 === 0 ? "UPSTREAM_ERROR" : null,

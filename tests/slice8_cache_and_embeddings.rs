@@ -398,7 +398,7 @@ async fn channel_inject_include_usage_false_preserves_strict_upstream_stream_com
             "weight": 100,
             "enabled": true,
             "injectIncludeUsage": false,
-            "modelMap": { "gpt-4o-mini": "strict-mini" },
+            "modelMap": { "gpt-6.2-sol": "strict-sol" },
             "initialKeys": [{ "label": "k1", "secret": "sk-strict-upstream-key-9999" }]
         })),
     )
@@ -434,7 +434,7 @@ async fn channel_inject_include_usage_false_preserves_strict_upstream_stream_com
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "Hello strict provider" }],
                         "stream": true
                     })

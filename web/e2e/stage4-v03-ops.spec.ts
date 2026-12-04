@@ -77,7 +77,7 @@ test.describe("Stage 4 v0.3 Ops — 渠道双协议与一键测活、未核销�
       await expect(probeBox.getByText("连通正常")).toBeVisible();
       await expect(probeBox.getByText("HTTP 200")).toBeVisible();
 
-      const modelChip = probeBox.getByRole("button", { name: "复制模型 ID claude-sonnet-4-6" });
+      const modelChip = probeBox.getByRole("button", { name: "复制模型 ID claude-opus-5-5" });
       await expect(modelChip).toBeVisible();
       await modelChip.click();
 

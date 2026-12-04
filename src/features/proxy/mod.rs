@@ -90,7 +90,7 @@ mod tests {
         let key_mask = crypto::mask_secret(&raw_key);
         sqlx::query(
             "INSERT INTO virtual_keys (id, user_id, name, key_hash, key_mask, enabled, rpm_limit, quota_limit_nano_usd, quota_used_nano_usd, allowed_models_json, created_at_ms, updated_at_ms)
-             VALUES ('vk_pg_1', ?, 'Playground Key', ?, ?, 1, 2, NULL, 0, '[\"deepseek-v3\"]', ?, ?)",
+             VALUES ('vk_pg_1', ?, 'Playground Key', ?, ?, 1, 2, NULL, 0, '[\"deepseek-v4-pro\"]', ?, ?)",
         )
         .bind(&user_id)
         .bind(&key_hash)
@@ -126,7 +126,7 @@ mod tests {
             vkey.clone(),
             PlaygroundRequestSpec {
                 request_id: "req_pg_stream_1".to_string(),
-                model: "deepseek-v3".to_string(),
+                model: "deepseek-v4-pro".to_string(),
                 messages: vec![PlaygroundMessage {
                     role: "user".to_string(),
                     content: "Explain quantum tunneling briefly.".to_string(),
@@ -142,7 +142,7 @@ mod tests {
         assert!(matches!(
             events.first(),
             Some(PlaygroundStreamEvent::Meta { request_id, model, .. })
-            if request_id == "req_pg_stream_1" && model == "deepseek-v3"
+            if request_id == "req_pg_stream_1" && model == "deepseek-v4-pro"
         ));
         assert!(events.iter().any(|ev| matches!(
             ev,
@@ -187,7 +187,7 @@ mod tests {
             vkey.clone(),
             PlaygroundRequestSpec {
                 request_id: "req_pg_forbidden".to_string(),
-                model: "gpt-4o".to_string(),
+                model: "gpt-6.2-astra".to_string(),
                 messages: vec![PlaygroundMessage {
                     role: "user".to_string(),
                     content: "Hi".to_string(),
@@ -210,7 +210,7 @@ mod tests {
             vkey.clone(),
             PlaygroundRequestSpec {
                 request_id: "req_pg_2".to_string(),
-                model: "deepseek-v3".to_string(),
+                model: "deepseek-v4-pro".to_string(),
                 messages: vec![PlaygroundMessage {
                     role: "user".to_string(),
                     content: "Second call".to_string(),
@@ -228,7 +228,7 @@ mod tests {
             vkey.clone(),
             PlaygroundRequestSpec {
                 request_id: "req_pg_3".to_string(),
-                model: "deepseek-v3".to_string(),
+                model: "deepseek-v4-pro".to_string(),
                 messages: vec![PlaygroundMessage {
                     role: "user".to_string(),
                     content: "Third call".to_string(),
@@ -264,7 +264,7 @@ mod tests {
             vkey.clone(),
             PlaygroundRequestSpec {
                 request_id: "req_pg_drop_abort".to_string(),
-                model: "deepseek-v3".to_string(),
+                model: "deepseek-v4-pro".to_string(),
                 messages: vec![PlaygroundMessage {
                     role: "user".to_string(),
                     content: "Stream slowly then disconnect".to_string(),

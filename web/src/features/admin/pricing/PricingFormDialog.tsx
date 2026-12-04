@@ -120,7 +120,7 @@ function PricingFormBody({
     let hasError = false;
 
     if (!resolvedModelId) {
-      setModelIdError("请输入逻辑模型标识（如 gpt-4o-mini）");
+      setModelIdError("请输入逻辑模型标识（如 gpt-6.2-sol）");
       hasError = true;
     } else if (/\s/.test(resolvedModelId)) {
       setModelIdError("模型标识不能包含空白字符");
@@ -237,7 +237,7 @@ function PricingFormBody({
                   setModelId(e.target.value);
                   if (modelIdError) setModelIdError(null);
                 }}
-                placeholder="例如：o3-mini 或 qwen-max"
+                placeholder="例如：gpt-6.2-astra 或 claude-opus-5-5"
                 spellCheck={false}
                 autoComplete="off"
                 className="font-mono"
@@ -263,7 +263,7 @@ function PricingFormBody({
               setDisplayName(e.target.value);
               if (displayNameError) setDisplayNameError(null);
             }}
-            placeholder="例如：OpenAI o3-mini"
+            placeholder="例如：GPT-6.2 Astra"
             aria-invalid={Boolean(displayNameError)}
             aria-describedby={displayNameError ? "pricing-display-name-err" : undefined}
             disabled={isSubmitting}

@@ -255,20 +255,20 @@ mod tests {
         ensure_dev_channels_and_pricings(&cfg, &db).await.unwrap();
         ensure_dev_channels_and_pricings(&cfg, &db).await.unwrap();
 
-        let mini_pricing = get_model_pricing(&db.reader, "gpt-4o-mini")
+        let sol_pricing = get_model_pricing(&db.reader, "gpt-6.2-sol")
             .await
             .unwrap()
-            .expect("gpt-4o-mini must be seeded");
-        assert!(mini_pricing.enabled);
-        assert!(mini_pricing.input_nano_per_1m > 0);
+            .expect("gpt-6.2-sol must be seeded");
+        assert!(sol_pricing.enabled);
+        assert!(sol_pricing.input_nano_per_1m > 0);
         assert!(
-            get_model_pricing(&db.reader, "gpt-4o")
+            get_model_pricing(&db.reader, "gpt-6.2-astra")
                 .await
                 .unwrap()
                 .is_some()
         );
         assert!(
-            get_model_pricing(&db.reader, "deepseek-v3")
+            get_model_pricing(&db.reader, "claude-opus-5-5")
                 .await
                 .unwrap()
                 .is_some()
@@ -281,12 +281,12 @@ mod tests {
         assert!(all_routable.len() >= 3);
         let restricted = list_routable_models_for_allowlist(
             &db.reader,
-            &["gpt-4o-mini".to_string(), "nonexistent-model".to_string()],
+            &["gpt-6.2-sol".to_string(), "nonexistent-model".to_string()],
         )
         .await
         .unwrap();
         assert_eq!(restricted.len(), 1);
-        assert_eq!(restricted[0].model_id, "gpt-4o-mini");
+        assert_eq!(restricted[0].model_id, "gpt-6.2-sol");
 
         // Candidate selection decrypts key into redacted UpstreamSecret
         let router_state = ChannelRouterState::new();
@@ -295,7 +295,7 @@ mod tests {
             &db.reader,
             &cfg.master_key,
             &router_state,
-            "gpt-4o-mini",
+            "gpt-6.2-sol",
             ChannelProtocol::Openai,
             now,
             3,
@@ -326,7 +326,7 @@ mod tests {
             &db.reader,
             &cfg.master_key,
             &router_state,
-            "gpt-4o-mini",
+            "gpt-6.2-sol",
             ChannelProtocol::Openai,
             now + 5_000,
             3,
@@ -352,7 +352,7 @@ mod tests {
             &db.reader,
             &cfg.master_key,
             &router_state,
-            "gpt-4o-mini",
+            "gpt-6.2-sol",
             ChannelProtocol::Openai,
             now + 6_000,
             3,

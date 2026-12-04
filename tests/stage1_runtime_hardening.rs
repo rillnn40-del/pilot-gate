@@ -353,7 +353,7 @@ async fn inflight_soft_floor_blocks_concurrent_micro_balance_overdraft_while_pre
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "hi" }],
                         "stream": false
                     })
@@ -393,7 +393,7 @@ async fn inflight_soft_floor_blocks_concurrent_micro_balance_overdraft_while_pre
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             json!({
-                                "model": "gpt-4o-mini",
+                                "model": "gpt-6.2-sol",
                                 "messages": [{ "role": "user", "content": "hold stream open" }],
                                 "stream": true
                             })
@@ -593,13 +593,13 @@ async fn single_pass_dns_reuses_keepalive_pool_with_one_lookup_and_classifies_re
     let (pr_st, _) = console_json(
         &app,
         Method::PUT,
-        "/console/api/admin/pricings/gpt-4o-mini",
+        "/console/api/admin/pricings/gpt-6.2-sol",
         &admin_cookie,
         &admin_csrf,
         Some(json!({
-            "displayName": "GPT-4o Mini",
-            "inputNanoPer1m": 150_000_000,
-            "outputNanoPer1m": 600_000_000,
+            "displayName": "GPT-6.2 Sol",
+            "inputNanoPer1m": 2_000_000_000_i64,
+            "outputNanoPer1m": 10_000_000_000_i64,
             "enabled": true
         })),
     )
@@ -626,7 +626,7 @@ async fn single_pass_dns_reuses_keepalive_pool_with_one_lookup_and_classifies_re
             "weight": 100,
             "enabled": true,
             "timeoutMs": 5000,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" }
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" }
         })),
     )
     .await;
@@ -675,7 +675,7 @@ async fn single_pass_dns_reuses_keepalive_pool_with_one_lookup_and_classifies_re
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
-                            "model": "gpt-4o-mini",
+                            "model": "gpt-6.2-sol",
                             "messages": [{ "role": "user", "content": "ping" }],
                             "stream": false
                         })
@@ -714,7 +714,7 @@ async fn single_pass_dns_reuses_keepalive_pool_with_one_lookup_and_classifies_re
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "steal imds" }],
                         "stream": false
                     })
@@ -958,13 +958,13 @@ async fn outbound_proxy_routes_through_container_hostname_proxy_under_strict_ssr
     let (pr_st, _) = console_json(
         &app,
         Method::PUT,
-        "/console/api/admin/pricings/gpt-4o-mini",
+        "/console/api/admin/pricings/gpt-6.2-sol",
         &admin_cookie,
         &admin_csrf,
         Some(json!({
-            "displayName": "GPT-4o Mini",
-            "inputNanoPer1m": 150_000_000,
-            "outputNanoPer1m": 600_000_000,
+            "displayName": "GPT-6.2 Sol",
+            "inputNanoPer1m": 2_000_000_000_i64,
+            "outputNanoPer1m": 10_000_000_000_i64,
             "enabled": true
         })),
     )
@@ -989,7 +989,7 @@ async fn outbound_proxy_routes_through_container_hostname_proxy_under_strict_ssr
             "priority": 1,
             "weight": 100,
             "enabled": true,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "k1", "secret": "sk-live-public-upstream-1234" }]
         })),
     )
@@ -1024,7 +1024,7 @@ async fn outbound_proxy_routes_through_container_hostname_proxy_under_strict_ssr
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "hello proxy" }],
                         "stream": false
                     })
@@ -1077,7 +1077,7 @@ async fn large_payload_input_cost_guard_blocks_1_nano_usd_freeloading_e2e() {
     assert_eq!(vk_st, StatusCode::CREATED);
     let raw_key = vk_body["plaintextKey"].as_str().unwrap().to_string();
 
-    // 100 KB prompt on gpt-4o ($2.50/1M input) -> ~25,000 tokens -> ~$0.0625 input cost >> $0.001 grace
+    // 100 KB prompt on gpt-6.2-astra ($8.00/1M input) -> ~25,000 tokens -> ~$0.20 input cost >> $0.001 grace
     let huge_text = "x".repeat(100_000);
     let resp = app
         .clone()
@@ -1089,7 +1089,7 @@ async fn large_payload_input_cost_guard_blocks_1_nano_usd_freeloading_e2e() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o",
+                        "model": "gpt-6.2-astra",
                         "messages": [{ "role": "user", "content": huge_text }],
                         "stream": false
                     })
@@ -1139,7 +1139,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
                     "trigger_404" => (
                         StatusCode::NOT_FOUND,
                         axum::Json(json!({
-                            "error": { "message": "model gpt-4o-mini not deployed on P1" }
+                            "error": { "message": "model gpt-6.2-sol not deployed on P1" }
                         })),
                     )
                         .into_response(),
@@ -1207,7 +1207,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
             "baseUrl": format!("http://127.0.0.1:{port}/p1"),
             "priority": 1,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "k1", "secret": "sk-p1-secret-1111" }]
         })),
     )
@@ -1229,7 +1229,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
             "baseUrl": format!("http://127.0.0.1:{port}/p2"),
             "priority": 2,
             "weight": 100,
-            "modelMap": { "gpt-4o-mini": "gpt-4o-mini" },
+            "modelMap": { "gpt-6.2-sol": "gpt-6.2-sol" },
             "initialKeys": [{ "label": "k2", "secret": "sk-p2-secret-2222" }]
         })),
     )
@@ -1265,7 +1265,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "trigger_413" }]
                     })
                     .to_string(),
@@ -1297,7 +1297,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "trigger_451" }]
                     })
                     .to_string(),
@@ -1338,7 +1338,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "trigger_404" }]
                     })
                     .to_string(),
@@ -1383,7 +1383,7 @@ async fn upstream_non_2xx_three_tier_classification_preserves_healthy_keys_on_41
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "gpt-4o-mini",
+                        "model": "gpt-6.2-sol",
                         "messages": [{ "role": "user", "content": "trigger_500" }]
                     })
                     .to_string(),
@@ -1471,7 +1471,7 @@ async fn graceful_shutdown_bounded_drain_settles_truncated_streams_before_closin
         .post(format!("http://{addr}/v1/chat/completions"))
         .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
         .json(&json!({
-            "model": "gpt-4o-mini",
+            "model": "gpt-6.2-sol",
             "stream": true,
             "messages": [{ "role": "user", "content": "slow stream interrupted by shutdown" }]
         }))

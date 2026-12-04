@@ -87,21 +87,21 @@ test.describe("Slice 6 Observability — 脱敏调用明细日志、1Hz 实时�
     await page.goto("/console/logs");
     await expect(page.locator("tbody tr").first()).toBeVisible();
 
-    // 1. 按 '/' 全局快捷键聚焦搜索框，输入带尾随空格的检索词 "gpt-4o " 验证不吞空格且同步至 URL 查询参数
+    // 1. 按 '/' 全局快捷键聚焦搜索框，输入带尾随空格的检索词 "gpt-6.2 " 验证不吞空格且同步至 URL 查询参数
     await page.keyboard.press("/");
     const searchInput = page.getByRole("searchbox", {
       name: "按模型、子密钥掩码或请求 ID 搜索",
     });
     await expect(searchInput).toBeFocused();
 
-    await searchInput.pressSequentially("gpt-4o ");
-    await expect(searchInput).toHaveValue("gpt-4o ");
+    await searchInput.pressSequentially("gpt-6.2 ");
+    await expect(searchInput).toHaveValue("gpt-6.2 ");
 
     await expect
       .poll(() => new URL(page.url()).searchParams.get("q"))
-      .toBe("gpt-4o ");
-    await expect(searchInput).toHaveValue("gpt-4o ");
-    await expect(page.locator("tbody tr").first()).toContainText("gpt-4o");
+      .toBe("gpt-6.2 ");
+    await expect(searchInput).toHaveValue("gpt-6.2 ");
+    await expect(page.locator("tbody tr").first()).toContainText("gpt-6.2");
 
     // 2. 验证筛选无结果 filtered-empty 空态与一键清空筛选 0ms 恢复（零骨架闪回）
     await searchInput.fill("__nonexistent_request_id_9981__");

@@ -43,10 +43,11 @@ import {
 type ExpiryPreset = "never" | "7d" | "30d" | "90d" | "custom";
 
 const FALLBACK_MODELS: ReadonlyArray<{ modelId: string; displayName: string }> = [
-  { modelId: "gpt-4o", displayName: "GPT-4o" },
-  { modelId: "gpt-4o-mini", displayName: "GPT-4o mini" },
-  { modelId: "claude-3-7-sonnet", displayName: "Claude 3.7 Sonnet" },
-  { modelId: "deepseek-r1", displayName: "DeepSeek R1" },
+  { modelId: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" },
+  { modelId: "gpt-6.2-astra", displayName: "GPT-6.2 Astra" },
+  { modelId: "claude-opus-5-5", displayName: "Claude Opus 5.5" },
+  { modelId: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5" },
+  { modelId: "deepseek-v4-pro", displayName: "DeepSeek V4 Pro" },
 ];
 
 export interface CreateKeyDialogProps {

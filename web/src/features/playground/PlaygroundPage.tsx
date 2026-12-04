@@ -97,7 +97,7 @@ function PlaygroundWorkbenchInner() {
   const usableKeys = resolveUsableVirtualKeys(allKeys, calibratedNowMs);
 
   // 派生有效模型与默认可用子 Key（零额外 useEffect 级联改写，同时保留用户跨页选择）
-  const effectiveModel = draft.model.trim() || availableModels[0]?.modelId || "gpt-4o-mini";
+  const effectiveModel = draft.model.trim() || availableModels[0]?.modelId || "gpt-6.2-sol";
   const effectiveVirtualKeyId =
     usableKeys.some((k) => k.id === draft.virtualKeyId)
       ? draft.virtualKeyId

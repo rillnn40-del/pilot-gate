@@ -132,7 +132,7 @@ export const DEFAULT_TEMPERATURE = 0.7;
 export const DEFAULT_SYSTEM_PROMPT = "你是一名严谨简洁的软件架构师，回答直接给出结论与关键依据。";
 export const DEFAULT_USER_PROMPT = "请用三句话介绍 Pilot Gate 多协议网关的核心特性与使用方式。";
 
-export function createDefaultPlaygroundDraft(defaultModel = "gpt-4o-mini"): PlaygroundDraft {
+export function createDefaultPlaygroundDraft(defaultModel = "gpt-6.2-sol"): PlaygroundDraft {
   return {
     model: defaultModel,
     credentialMode: "keyId",

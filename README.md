@@ -184,7 +184,7 @@ server {
    - **OpenAI 兼容渠道**：填写带 `/v1` 的地址，如 `https://api.openai.com/v1` 或 `https://api.deepseek.com/v1`；
    - **Anthropic 原生渠道**：填写 `https://api.anthropic.com`（若使用已带 `/v1` 的第三方中转也可直接填入，网关会自动防重复拼接 `/v1`）；
    - 填入一把或多把上游 API Key 并保存后，可在右侧抽屉点击「**测试连通性**」一键校验连通状态并复制上游模型 ID。
-2. **模型定价目录**：添加对外开放的逻辑模型 ID（如 `gpt-5.4`、`claude-sonnet-4-6`、`gpt-4o-mini`、`text-embedding-3-small`）及每百万 Token 输入 / 可选缓存命中输入 / 输出美元单价。
+2. **模型定价目录**：添加对外开放的逻辑模型 ID（如 `gpt-6.2-astra`、`gpt-6.2-sol`、`claude-opus-5-5`、`claude-sonnet-5-5`、`deepseek-v4-pro`、`text-embedding-3-small`）及每百万 Token 输入 / 可选缓存命中输入 / 输出美元单价。
 3. **租户与券码治理**：按需签发一次性注册**邀请码**与充值**兑换码**（未核销券码可随时作废），或直接为账户调额、重置口令。
 
 ### 第 2 步：核销额度并签发虚拟子 Key
@@ -206,7 +206,7 @@ claude
 在 `~/.codex/config.toml`（或 OpenAI SDK）中将 `base_url` 指向网关 `/v1`（网关原生转发 `/v1/responses` 且绝不注入非标 `stream_options`）：
 
 ```toml
-model = "gpt-5.4"
+model = "gpt-6.2-astra"
 model_provider = "pilot"
 
 [model_providers.pilot]
@@ -223,7 +223,7 @@ curl https://llm.example.com/v1/chat/completions \
   -H "Authorization: Bearer sk-pilot-your-subkey" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-4o-mini",
+    "model": "gpt-6.2-sol",
     "stream": true,
     "messages": [{"role": "user", "content": "用一句话介绍 Rust 所有权机制"}]
   }'
@@ -252,7 +252,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="gpt-4o-mini",
+    model="gpt-6.2-sol",
     messages=[{"role": "user", "content": "Hello!"}],
 )
 print(resp.choices[0].message.content)

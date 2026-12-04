@@ -123,7 +123,7 @@ test.describe("Slice 3 Virtual Keys — 单次明文签发复制、16 格像素�
     await quotaInput.fill("25");
     await quotaInput.blur();
 
-    await createDialog.getByRole("button", { name: "gpt-4o-mini", exact: true }).click();
+    await createDialog.getByRole("button", { name: "gpt-6.2-sol", exact: true }).click();
     await createDialog.getByRole("button", { name: "立即签发子 Key" }).click();
 
     // 2. 平滑切换至单次明文展示态，核验唯一明文警告、sk-pilot-... 明文与复制交互
@@ -212,7 +212,7 @@ test.describe("Slice 3 Virtual Keys — 单次明文签发复制、16 格像素�
         name: baseKeyName,
         rpmLimit: 120,
         quotaLimitNanoUsd: 10_000_000_000,
-        allowedModels: ["gpt-4o-mini"],
+        allowedModels: ["gpt-6.2-sol"],
         expiresAtMs: null,
       },
     });

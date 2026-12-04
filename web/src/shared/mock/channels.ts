@@ -236,8 +236,8 @@ export function handleChannelAndPricingRoutes(
     const mappedModels = Object.values(ch.modelMap);
     const defaultDiscovered =
       ch.upstreamProtocol === "anthropic"
-        ? ["claude-sonnet-4-6", "claude-3-7-sonnet"]
-        : ["gpt-5.4", "gpt-5.4-mini", "gpt-4o", "gpt-4o-mini"];
+        ? ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        : ["gpt-6.2-astra", "gpt-6.2-sol", "deepseek-v4-pro", "deepseek-v4-flash"];
     const discoveredModels = Array.from(
       new Set([...mappedModels, ...defaultDiscovered]),
     ).slice(0, 100);
