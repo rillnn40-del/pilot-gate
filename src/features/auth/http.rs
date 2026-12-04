@@ -15,6 +15,9 @@ use super::domain::{
 };
 use super::limiter::{LOGIN_ACCOUNT_RPM, LOGIN_IP_RPM, REGISTER_IP_RPM, extract_client_ip_key};
 use super::repo::{self, SESSION_COOKIE_MAX_AGE_SECS, SESSION_COOKIE_NAME};
+use super::turnstile::{
+    TURNSTILE_ACTION_LOGIN, TURNSTILE_ACTION_REGISTER, verify_turnstile_if_enabled,
+};
 use crate::app::AppState;
 use crate::features::channels::{self, AvailableModelDto};
 use crate::features::keys;
@@ -231,6 +234,8 @@ fn extract_single_header(
 struct LoginRequest {
     email: String,
     password: String,
+    #[serde(default)]
+    turnstile_token: Option<String>,
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -238,6 +243,10 @@ impl std::fmt::Debug for LoginRequest {
         f.debug_struct("LoginRequest")
             .field("email", &self.email)
             .field("password", &"[REDACTED]")
+            .field(
+                "turnstile_token",
+                &self.turnstile_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -249,6 +258,8 @@ struct RegisterRequest {
     display_name: String,
     password: String,
     invite_code: String,
+    #[serde(default)]
+    turnstile_token: Option<String>,
 }
 
 impl std::fmt::Debug for RegisterRequest {
@@ -258,6 +269,10 @@ impl std::fmt::Debug for RegisterRequest {
             .field("display_name", &self.display_name)
             .field("password", &"[REDACTED]")
             .field("invite_code", &self.invite_code)
+            .field(
+                "turnstile_token",
+                &self.turnstile_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -368,6 +383,14 @@ async fn login_handler(
         "too many login attempts for this account, please try again later",
     )?;
 
+    verify_turnstile_if_enabled(
+        &state,
+        req.turnstile_token.as_deref(),
+        &peer_ip,
+        TURNSTILE_ACTION_LOGIN,
+    )
+    .await?;
+
     let maybe_user = repo::find_user_by_email(&state.db.reader, &normalized_email).await?;
 
     let password_too_long = req.password.len() > MAX_PASSWORD_CHARS * 4
@@ -434,10 +457,8 @@ async fn register_handler(
     verify_csrf_headers(&method, &headers, None)?;
 
     let reg_limit_msg = "too many registration attempts from this IP, please try again later";
-    let reg_key = format!(
-        "register:ip:{}",
-        extract_client_ip_key(&extensions, &headers, &state.config.trusted_proxies)
-    );
+    let peer_ip = extract_client_ip_key(&extensions, &headers, &state.config.trusted_proxies);
+    let reg_key = format!("register:ip:{peer_ip}");
     state
         .auth_limiter
         .peek_api(&reg_key, REGISTER_IP_RPM, reg_limit_msg)?;
@@ -459,6 +480,20 @@ async fn register_handler(
             return Err(val_err);
         }
     };
+
+    if let Err(captcha_err) = verify_turnstile_if_enabled(
+        &state,
+        req.turnstile_token.as_deref(),
+        &peer_ip,
+        TURNSTILE_ACTION_REGISTER,
+    )
+    .await
+    {
+        state
+            .auth_limiter
+            .consume_api(&reg_key, REGISTER_IP_RPM, reg_limit_msg)?;
+        return Err(captcha_err);
+    }
 
     // Fast read-only preflight rejects invalid/used/expired invite codes with ZERO Argon2id CPU cost
     let invite_valid =

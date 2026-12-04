@@ -57,7 +57,7 @@ pilot-gate/
 │   │   ├── ssrf.rs                # 同步 URL/字面量 IP 预检 + reqwest 连接层 SsrfSafeDnsResolver（含容器代理主机名放行）
 │   │   └── embedded_spa.rs        # rust-embed 托管、双斜杠归一化、全局 __CSP_NONCE__ 注入与防穿越/防吞 404
 │   └── features/                  # 垂直业务切片（内聚领域纯函数 + SQL + Handler）
-│       ├── auth/                  # 邀请码开户与作废、本人改密、重置租户密码、真实 IP 限流、Cookie/CSRF 与过期会话清理
+│       ├── auth/                  # 邀请码开户与作废、Turnstile 登录/注册人机验签、改密/重置、真实 IP 限流、Cookie/CSRF 与过期会话清理
 │       ├── billing/               # 钱包账本（永久保留）、兑换码核销与作废、管理员调额、有界租户汇总与分桶统计
 │       ├── keys/                  # 虚拟子 Key 生命周期、乐观锁、governor RPM 限流与预估输入成本在途并发守卫
 │       ├── channels/              # 双协议渠道（含代理开关、连通性探测与模型发现）、加密号池、模型目录与三档精细选路
@@ -106,10 +106,10 @@ pilot-gate/
 前后端 DTO 详细字段以 Rust `src/features/*/http.rs` 与前端 [`web/src/shared/types.ts`](./web/src/shared/types.ts)（JSON 统一 `camelCase`，Vitest 契约测试强校验对齐）为真相源，跨层固定遵守以下四项协议不变量：
 
 1. **严格 Nonce CSP 与 HTML 模板注入**：
-   - 管控面 HTML 每次请求生成 16 字节高熵 Base64 Nonce，下发 `Content-Security-Policy: default-src 'self'; script-src 'nonce-{NONCE}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`。
-   - 渲染时全局重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}` 及全部 `__CSP_NONCE__` 占位符；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
+   - 管控面 HTML 每次请求生成 16 字节高熵 Base64 Nonce，默认下发 `Content-Security-Policy: default-src 'self'; script-src 'nonce-{NONCE}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`；仅当成对配置 Cloudflare Turnstile 时，额外放行 `https://challenges.cloudflare.com`（`script-src` 仍禁 `'self'`，并增设 `frame-src https://challenges.cloudflare.com`）。
+   - 渲染时全局重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}`、`__SITE_NAME__` → HTML 转义后的站点名、`__TURNSTILE_SITE_KEY__` → Site Key（未启用为空）及全部 `__CSP_NONCE__` 占位符；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
 2. **双平面对偶错误信封**：
-   - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
+   - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），人机验证缺失/失败返回 `400 CAPTCHA_REQUIRED` / `400 CAPTCHA_FAILED`，验签上游超时或故障按 Fail-closed 返回 `503 CAPTCHA_UNAVAILABLE`，乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
    - **数据面（`/v1/*`）**：OpenAI 路由返回 `{ "error": { "message", "type", "code" } }`，`/v1/messages*` 路由返回 Anthropic SDK 标准 `{ "type": "error", "error": { "type", "message" } }`（限流均携带 `Retry-After`）。
 3. **受控 SSE 四帧与心跳看门狗契约**：
    - `POST {ADMIN_PATH}/api/playground/completions` 按序发送扁平 JSON 帧 `event: meta` → `event: delta` → `event: done`（或异常时 `event: error`）。

@@ -13,6 +13,9 @@ export type ApiErrorCode =
   | "VALIDATION_FAILED"
   | "SSRF_BLOCKED"
   | "CODE_INVALID"
+  | "CAPTCHA_REQUIRED"
+  | "CAPTCHA_FAILED"
+  | "CAPTCHA_UNAVAILABLE"
   | "NOT_FOUND"
   | "CONFLICT_ALREADY_USED"
   | "CONFLICT_STALE_VERSION"
@@ -74,6 +77,7 @@ export interface BootstrapResponse {
 export interface LoginRequest {
   email: string;
   password: string;
+  turnstileToken?: string;
 }
 
 export interface RegisterRequest {
@@ -81,6 +85,7 @@ export interface RegisterRequest {
   displayName: string;
   password: string;
   inviteCode: string;
+  turnstileToken?: string;
 }
 
 export interface ChangePasswordRequest {

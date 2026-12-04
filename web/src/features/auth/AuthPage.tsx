@@ -8,6 +8,11 @@ import { Input, PasswordInput } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { loginWithPassword, registerWithInvite } from "@/shared/api";
+import {
+  formatBrandWordmark,
+  resolveSiteName,
+  resolveTurnstileSiteKey,
+} from "@/shared/format";
 import { type ThemeMode, useTheme } from "@/shared/theme";
 import type { BootstrapResponse } from "@/shared/types";
 
@@ -22,16 +27,29 @@ import {
   type RegisterFormValues,
 } from "./authSchemas";
 import { DevDemoBar, type DevDemoPreset } from "./DevDemoBar";
+import { TurnstileWidget, type TurnstileWidgetState } from "./TurnstileWidget";
 
 export interface AuthPageProps {
   onAuthenticated: (boot: BootstrapResponse) => void;
 }
 
 export function AuthPage({ onAuthenticated }: AuthPageProps) {
-  const { mode: themeMode, setMode: setThemeMode } = useTheme();
+  const { mode: themeMode, resolved: resolvedTheme, setMode: setThemeMode } = useTheme();
+  const brandWordmark = formatBrandWordmark(resolveSiteName());
+  const turnstileSiteKey = resolveTurnstileSiteKey();
+
   const [formMode, setFormMode] = useState<AuthFormMode>("login");
   const [loginErrorBanner, setLoginErrorBanner] = useState<string | null>(null);
   const [registerErrorBanner, setRegisterErrorBanner] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileState, setTurnstileState] = useState<TurnstileWidgetState>("loading");
+  const [turnstileResetSeq, setTurnstileResetSeq] = useState(0);
+
+  const resetTurnstile = () => {
+    if (!turnstileSiteKey) return;
+    setTurnstileToken(null);
+    setTurnstileResetSeq((seq) => seq + 1);
+  };
 
   const loginForm = useForm<LoginFormValues>({
     resolver: loginFormResolver,
@@ -56,6 +74,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
       setFormMode(next);
       setLoginErrorBanner(null);
       setRegisterErrorBanner(null);
+      setTurnstileToken(null);
     }
   };
 
@@ -81,13 +100,19 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   const onSubmitLogin = loginForm.handleSubmit(async (values) => {
     setLoginErrorBanner(null);
+    if (turnstileSiteKey && !turnstileToken) {
+      setLoginErrorBanner("请先完成安全验证后再登录。");
+      return;
+    }
     try {
       const boot = await loginWithPassword({
         email: values.email.trim(),
         password: values.password,
+        ...(turnstileToken ? { turnstileToken } : {}),
       });
       onAuthenticated(boot);
     } catch (err) {
+      resetTurnstile();
       const { bannerMessage, fields } = extractAuthErrorPresentation(err);
       for (const [key, msg] of Object.entries(fields)) {
         if (key === "email" || key === "password") {
@@ -100,15 +125,21 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   const onSubmitRegister = registerForm.handleSubmit(async (values) => {
     setRegisterErrorBanner(null);
+    if (turnstileSiteKey && !turnstileToken) {
+      setRegisterErrorBanner("请先完成安全验证后再提交开户。");
+      return;
+    }
     try {
       const boot = await registerWithInvite({
         inviteCode: normalizeInviteCode(values.inviteCode),
         email: values.email.trim(),
         displayName: values.displayName.trim(),
         password: values.password,
+        ...(turnstileToken ? { turnstileToken } : {}),
       });
       onAuthenticated(boot);
     } catch (err) {
+      resetTurnstile();
       const { bannerMessage, fields } = extractAuthErrorPresentation(err);
       for (const [key, msg] of Object.entries(fields)) {
         if (
@@ -126,6 +157,16 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
 
   const isLogin = formMode === "login";
   const activeBanner = isLogin ? loginErrorBanner : registerErrorBanner;
+  const requiresCaptcha = turnstileSiteKey !== null;
+  const isCaptchaBlocked = requiresCaptcha && turnstileToken === null;
+  const captchaHintText =
+    turnstileState === "loading"
+      ? "正在加载安全验证组件，完成后即可提交。"
+      : turnstileState === "expired"
+        ? "安全验证已过期，请重新完成上方验证。"
+        : turnstileState === "error"
+          ? "安全验证加载失败，请点击上方「重试」后再提交。"
+          : "请先完成上方安全验证后再提交。";
 
   return (
     <div className="grid min-h-dvh bg-background text-foreground lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
@@ -136,7 +177,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
           <div className="flex items-center gap-2.5 lg:hidden">
             <LogoTile size={30} />
             <span className="font-pixel text-pixel-lg tracking-[1px] text-foreground">
-              PILOT GATE
+              {brandWordmark}
             </span>
           </div>
 
@@ -249,15 +290,44 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
                   )}
                 </div>
 
-                <Button
-                  type="submit"
-                  variant="cta"
-                  size="lg"
-                  loading={loginForm.formState.isSubmitting}
-                  className="mt-1 w-full"
-                >
-                  {loginForm.formState.isSubmitting ? "正在验证身份…" : "登录进入工作台"}
-                </Button>
+                {turnstileSiteKey && (
+                  <TurnstileWidget
+                    siteKey={turnstileSiteKey}
+                    action="login"
+                    theme={resolvedTheme}
+                    resetSignal={turnstileResetSeq}
+                    onTokenChange={setTurnstileToken}
+                    onStateChange={setTurnstileState}
+                  />
+                )}
+
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <span
+                    tabIndex={isCaptchaBlocked ? 0 : undefined}
+                    aria-describedby={isCaptchaBlocked ? "login-captcha-hint" : undefined}
+                    title={isCaptchaBlocked ? captchaHintText : undefined}
+                    className="block w-full rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <Button
+                      type="submit"
+                      variant="cta"
+                      size="lg"
+                      disabled={isCaptchaBlocked}
+                      loading={loginForm.formState.isSubmitting}
+                      className="w-full"
+                    >
+                      {loginForm.formState.isSubmitting ? "正在验证身份…" : "登录进入工作台"}
+                    </Button>
+                  </span>
+                  {isCaptchaBlocked && (
+                    <p
+                      id="login-captcha-hint"
+                      className="text-center text-xs text-muted-foreground"
+                    >
+                      {captchaHintText}
+                    </p>
+                  )}
+                </div>
               </form>
             ) : (
               <form
@@ -343,15 +413,44 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
                   )}
                 </div>
 
-                <Button
-                  type="submit"
-                  variant="cta"
-                  size="lg"
-                  loading={registerForm.formState.isSubmitting}
-                  className="mt-1 w-full"
-                >
-                  {registerForm.formState.isSubmitting ? "正在核销开户…" : "核销邀请码并开户"}
-                </Button>
+                {turnstileSiteKey && (
+                  <TurnstileWidget
+                    siteKey={turnstileSiteKey}
+                    action="register"
+                    theme={resolvedTheme}
+                    resetSignal={turnstileResetSeq}
+                    onTokenChange={setTurnstileToken}
+                    onStateChange={setTurnstileState}
+                  />
+                )}
+
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <span
+                    tabIndex={isCaptchaBlocked ? 0 : undefined}
+                    aria-describedby={isCaptchaBlocked ? "register-captcha-hint" : undefined}
+                    title={isCaptchaBlocked ? captchaHintText : undefined}
+                    className="block w-full rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <Button
+                      type="submit"
+                      variant="cta"
+                      size="lg"
+                      disabled={isCaptchaBlocked}
+                      loading={registerForm.formState.isSubmitting}
+                      className="w-full"
+                    >
+                      {registerForm.formState.isSubmitting ? "正在核销开户…" : "核销邀请码并开户"}
+                    </Button>
+                  </span>
+                  {isCaptchaBlocked && (
+                    <p
+                      id="register-captcha-hint"
+                      className="text-center text-xs text-muted-foreground"
+                    >
+                      {captchaHintText}
+                    </p>
+                  )}
+                </div>
               </form>
             )}
 

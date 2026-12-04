@@ -274,6 +274,9 @@ print(resp.choices[0].message.content)
 | `PILOT_BIND_ADDR` | `--bind-addr` | `127.0.0.1:8080` | HTTP 监听地址（Docker 容器内默认为 `0.0.0.0:8080`） |
 | `PILOT_DATABASE_URL` | `--database-url` | `sqlite://pilot-gate.db?mode=rwc` | SQLite 数据库文件路径连接串 |
 | `PILOT_ADMIN_PATH` | `--admin-path` | `/console` | 管控台挂载子路径（匹配 `/[a-zA-Z0-9_-]+`，禁 `/v1`、`/healthz`） |
+| `PILOT_SITE_NAME` | `--site-name` | `Pilot Gate` | 自定义控制台品牌显示名称与浏览器标题（最长 64 字符，自动 HTML 转义） |
+| `PILOT_TURNSTILE_SITE_KEY` | `--turnstile-site-key` | 空（关闭） | Cloudflare Turnstile Site Key（需与 `PILOT_TURNSTILE_SECRET_KEY` 成对配置，开启登录与注册人机验证） |
+| `PILOT_TURNSTILE_SECRET_KEY` | `--turnstile-secret-key` | 空（关闭） | Cloudflare Turnstile Secret Key（成对校验，上游故障时 Fail-closed 拒绝放行） |
 | `PILOT_COOKIE_SECURE` | `--cookie-secure` | 生产 `true` / `--dev` `false` | 会话 Cookie 是否带 `Secure` 标志 |
 
 ### 网络边界、并发水位与运维治理

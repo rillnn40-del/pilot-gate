@@ -22,7 +22,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::shared::config::AppConfig;
 use crate::shared::db::DbPools;
-use crate::shared::embedded_spa::{EmbeddedSpa, SpaError};
+use crate::shared::embedded_spa::{EmbeddedSpa, SpaError, SpaRuntimeOptions};
 use crate::shared::error::{
     AnthropicError, OpenAiError, extract_request_id, generate_request_id, now_ms, scope_request_id,
 };
@@ -95,6 +95,7 @@ pub struct AppState {
     pub router_state: crate::features::channels::ChannelRouterState,
     pub live_hub: crate::features::observability::LiveTrafficHub,
     pub settlement_tracker: SettlementTracker,
+    pub turnstile_verify_url: String,
     pub shutting_down: Arc<AtomicBool>,
     pub shutdown_tx: broadcast::Sender<()>,
     force_close_tx: tokio::sync::watch::Sender<bool>,
@@ -124,10 +125,16 @@ impl AppState {
             router_state: crate::features::channels::ChannelRouterState::new(),
             live_hub: crate::features::observability::LiveTrafficHub::new(),
             settlement_tracker: SettlementTracker::new(),
+            turnstile_verify_url: crate::features::auth::DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             force_close_tx,
         })
+    }
+
+    pub fn with_turnstile_verify_url(mut self, url: impl Into<String>) -> Self {
+        self.turnstile_verify_url = url.into();
+        self
     }
 
     pub fn trigger_force_close_streams(&self) {
@@ -324,7 +331,14 @@ async fn scope_request_id_middleware(req: Request<axum::body::Body>, next: Next)
 }
 
 pub fn build_app(state: AppState) -> Result<Router, SpaError> {
-    let spa = EmbeddedSpa::new(&state.config.admin_path, state.config.dist_dir.clone())?;
+    let spa = EmbeddedSpa::with_options(
+        &state.config.admin_path,
+        state.config.dist_dir.clone(),
+        SpaRuntimeOptions {
+            site_name: state.config.site_name.clone(),
+            turnstile_site_key: state.config.turnstile_site_key.clone(),
+        },
+    )?;
     Ok(build_app_with_spa(state, spa))
 }
 
