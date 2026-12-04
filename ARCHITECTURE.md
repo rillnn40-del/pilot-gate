@@ -43,7 +43,7 @@ pilot-gate/
 ├── migrations/                    # sqlx 顺序只读 SQLite 迁移脚本
 ├── src/
 │   ├── main.rs                    # 唯一入口：强类型配置校验、双池建立、信号监听与优雅停机
-│   ├── app.rs                     # 路由总装、RequestId / Trace / 安全响应头中间件
+│   ├── app.rs                     # 路由总装（含 GET / 动态引导）、RequestId 作用域 / Trace / 安全响应头中间件
 │   ├── shared/                    # 零业务反向依赖的深模块底座（严禁建杂糅 utils/）
 │   │   ├── config.rs              # clap CLI + Env 解析与生产 Fail-closed 校验
 │   │   ├── db.rs                  # SQLite 六项 PRAGMA、多读池与单写池封装
@@ -107,7 +107,7 @@ pilot-gate/
 
 | 编号 | 决策结论 | 为什么刻意这么做（拒绝的替代方案及原因） |
 |---|---|---|
-| **ADR-01** | **Vite 8 单包同步构建（`rolldownOptions.output.inlineDynamicImports: true`），禁路由懒加载** | 后端执行无 `'self'` 的严格 `script-src 'nonce-{random}'` CSP；ES 动态 `import("./chunk.js")` 无法自动继承入口脚本 nonce 会被浏览器直接拦截，且总包 `< 1MB` 的工具面板同步直引可换取切页 `0ms` 零骨架闪烁。 |
+| **ADR-01** | **Vite 8 单包同步构建（`rolldownOptions.output.codeSplitting: false`），禁路由懒加载** | 后端执行无 `'self'` 的严格 `script-src 'nonce-{random}'` CSP；ES 动态 `import("./chunk.js")` 无法自动继承入口脚本 nonce 会被浏览器直接拦截，且总包 `< 1MB` 的工具面板同步直引可换取切页 `0ms` 零骨架闪烁。 |
 | **ADR-02** | **准入余额预检 + 流结束后原子实扣（不做 `max_tokens` 预冻结）** | 大多数 OpenAI 兼容客户端不传 `max_tokens`，若按模型上下文上限（128k+）预冻结会导致小余额正常请求被误拒；改为准入核验余额 `> 0`，流结束后毫秒级扣减，若单次轻微穿透至 `<= 0` 则立即阻断后续新请求。 |
 | **ADR-03** | **仅在流式首包（TTFT）刷出前执行跨 Key / 跨渠道自动故障切换** | 一旦已向客户端发出 HTTP `200 text/event-stream` 及部分 chunk，中途静默拼接另一模型的上下文会产生语义错乱的数据损坏；首包后中断统一闭合流并按已吐出内容估算结算。 |
 | **ADR-04** | **SQLite 物理拆分为多连接只读池 + `max_connections(1)` 单写池（`BEGIN IMMEDIATE`）** | 即便开启 WAL，SQLite 同一时刻也只有一个写者；默认的 `DEFERRED` 事务先读后写升级锁时会绕过 `busy_timeout` 瞬抛 `SQLITE_BUSY`。应用层单写池排队 + 事务外完成网络/加密计算可彻底消灭锁库。 |

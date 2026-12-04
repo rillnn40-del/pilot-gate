@@ -14,7 +14,7 @@
 |---|---|---|---|
 | Web 框架与 SSE | `axum 0.8` + `tower-http 0.7` + `axum-extra 0.12` | Tokio 官方生态标准，原生支持 `axum::serve(...).with_graceful_shutdown(...)`、`Sse` `KeepAlive` 心跳（默认 15s）与类型化 `CookieJar` | 手写 HTTP 路由分发、SSE 定时心跳帧协程、Graceful Shutdown 排空与 `Set-Cookie` 属性拼接 |
 | SQLite 持久化与迁移 | `sqlx 0.9`（`sqlite`, `runtime-tokio`, `migrate`） | 纯异步编译期/运行期 SQL 校验，`SqliteConnectOptions` 原生支持 `WAL`、`busy_timeout(5s)`、`synchronous(NORMAL)`、`foreign_keys(true)` 四联配置及内嵌迁移 | 手写 schema 版本表与迁移器、手工管理连接生命周期及 SQL 参数防注入绑定 |
-| 上游流式代理客户端 | `reqwest 0.13`（`rustls`, `stream`, `json`）+ `eventsource-stream 0.2` | Rust 事实标准异步 HTTP 客户端，纯 Rust TLS 免系统 OpenSSL 依赖，支持字节流零拷贝透传与取消传播 | 手搓 chunked 传输解码、跨行断包 SSE 帧拼接器与连接池复用 |
+| 上游流式代理客户端 | `reqwest 0.13`（`rustls-no-provider` + `rustls` `ring`, `stream`, `json`）+ `eventsource-stream 0.2` | Rust 事实标准异步 HTTP 客户端，纯 Rust/MSVC TLS 免系统 OpenSSL 与 `cmake`/`nasm` 依赖，支持字节流零拷贝透传与取消传播 | 手搓 chunked 传输解码、跨行断包 SSE 帧拼接器与连接池复用 |
 | 速率限流（子 Key RPM） | `governor 0.10` | 工业级 GCRA 无锁内存限流器，原生支持 `DefaultKeyedRateLimiter` 按子 Key ID 独立限速并返回精确等待时长 | 手写易出现并发竞态与内存泄漏的滑动窗口 / 令牌桶定时器 |
 | 密码学与凭证保护 | `argon2 0.6` + `aes-gcm 0.11` + `sha2 0.11` + `rand 0.9` | RustCrypto 官方审计套件，分别负责用户密码 Argon2id 哈希、上游真实 Key AES-256-GCM 认证加密及子 Key SHA-256 摘要 | 自研脆弱加盐哈希、缺乏完整性校验的分组加密与弱随机令牌生成 |
 | 配置校验与静态内嵌 | `clap 4.6`（`derive`, `env`）+ `rust-embed 8.14` + `mime_guess 2` | 单一结构体同时声明 CLI 参数与环境变量强类型解析；编译期将 `web/dist/` 内嵌进二进制并在开发态直读磁盘 | 散落各处的 `std::env::var` 解析样板、手写静态文件打包脚本与 MIME 映射表 |
@@ -24,7 +24,7 @@
 
 | 层级 / 模块 | 选型（2026 稳定大版本） | 一句话理由（现代性 + 可靠性依据） | 省掉的自造轮子代码 |
 |---|---|---|---|
-| 构建底座与样式引擎 | `React 19` + `Vite 8`（Rolldown）+ `Tailwind CSS v4`（`@tailwindcss/vite`） | Vite 8 Rust Rolldown 极速单包构建（`rolldownOptions.output.inlineDynamicImports: true`），Tailwind v4 零 JS 配置文件直载 `sunset-paper-ui` CSS 变量 | 手写 PostCSS/Webpack 配置、CSP Nonce 标签注入插件（Vite 原生 `html.cspNonce`） |
+| 构建底座与样式引擎 | `React 19` + `Vite 8`（Rolldown）+ `Tailwind CSS v4`（`@tailwindcss/vite`） | Vite 8 Rust Rolldown 极速单包构建（`rolldownOptions.output.codeSplitting: false`），Tailwind v4 零 JS 配置文件直载 `sunset-paper-ui` CSS 变量 | 手写 PostCSS/Webpack 配置、CSP Nonce 标签注入插件（Vite 原生 `html.cspNonce`） |
 | 无障碍交互原语与图标 | `shadcn/ui`（CLI v4 `--base radix`）+ `lucide-react` | 与 `sunset-paper-ui` 的 Radix 重绘配方 100% 字节级兼容，自带焦点陷阱、键盘导航与 ARIA 语义 | 手搓 Dialog/Sheet/Select/Command 焦点管理、遮罩滚动锁与无障碍键盘交互 |
 | 服务端缓存与轮询治理 | `@tanstack/react-query v5` | 原生落实 L1 共享缓存切页 `0ms`、`refetchOnWindowFocus: false`、后台标签页暂停轮询与按 ID 局部乐观更新 | 手搓全局 Store 请求去重、轮询定时器启停与过期缓存失效逻辑 |
 | 同步路由与 URL 状态 | `@tanstack/react-router v1`（代码定义静态路由树） | 100% 类型安全 `<Link>` 与 URL `SearchParams` 解析，代码静态直引天然杜绝动态 chunk 破坏严格 CSP Nonce | 手写 `history.pushState` 监听与易失步的 URL 查询串解析器（免额外引入 `nuqs`） |
@@ -42,7 +42,7 @@
 
 ## 3. 2026 过时与不兼容避坑提示
 
-1. **禁在 Vite 8 中沿用 `build.rollupOptions`**：Vite 8 已全面切换至 Rolldown，必须使用 `build.rolldownOptions: { output: { inlineDynamicImports: true } }`，避免弃用告警。
+1. **禁在 Vite 8 中沿用 `build.rollupOptions` 或已弃用的 `inlineDynamicImports`**：Vite 8 已全面切换至 Rolldown，必须使用 `build.rolldownOptions: { output: { codeSplitting: false } }`，避免弃用告警。
 2. **禁安装已废弃的 `@tanstack/router-vite-plugin` 或开启路由自动拆包**：若用插件须装 `@tanstack/router-plugin` 且显式 `autoCodeSplitting: false`；本项目直接采用**代码式静态路由树（Code-Based Static Routes）**，从根源杜绝异步 chunk 违反 `script-src 'nonce-...'`（无 `'self'`）。
 3. **禁裸跑 `npx shadcn@latest init` 不带 `--base`**：2026 `shadcn` CLI v4 默认初始化为 Base UI（`render` prop + `data-checked`），而 `sunset-paper-ui` 组件配方基于 Radix 原语，初始化必须显式传 `--base radix`。
 4. **禁在单机双角色网关中引入 Casbin / CASL 或 Redis**：仅 `admin` 与 `user` 两级固定身份 + 单进程内嵌架构，直接用枚举提取器（`AdminUser` / `AuthUser`）+ 进程内 `governor` 限流 + `tokio::sync::broadcast` 管理端实时事件流即可，拒绝伪现代分布式升维。

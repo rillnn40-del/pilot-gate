@@ -25,6 +25,24 @@ pub fn generate_request_id() -> String {
     format!("req_{}", hex::encode(buf))
 }
 
+tokio::task_local! {
+    static CURRENT_REQUEST_ID: String;
+}
+
+pub async fn scope_request_id<F>(request_id: String, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_REQUEST_ID.scope(request_id, fut).await
+}
+
+pub fn current_request_id() -> Option<String> {
+    CURRENT_REQUEST_ID
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiErrorBody {
@@ -162,6 +180,7 @@ impl IntoResponse for ApiError {
         let request_id = self
             .request_id
             .filter(|id| !id.is_empty())
+            .or_else(current_request_id)
             .unwrap_or_else(generate_request_id);
 
         let envelope = ApiErrorEnvelope {
@@ -458,5 +477,38 @@ mod tests {
         let rpm_json: serde_json::Value = serde_json::from_slice(&rpm_bytes).unwrap();
         assert_eq!(rpm_json["error"]["type"], "rate_limit_exceeded");
         assert_eq!(rpm_json["error"]["code"], "rate_limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn api_error_prefers_explicit_then_task_local_then_generated_request_id() {
+        let scoped_resp = scope_request_id("req_scoped_abc".to_string(), async {
+            ApiError::not_found("missing route").into_response()
+        })
+        .await;
+        let scoped_bytes = scoped_resp.into_body().collect().await.unwrap().to_bytes();
+        let scoped_json: serde_json::Value = serde_json::from_slice(&scoped_bytes).unwrap();
+        assert_eq!(scoped_json["error"]["requestId"], "req_scoped_abc");
+
+        let explicit_resp = scope_request_id("req_scoped_abc".to_string(), async {
+            ApiError::not_found("missing route")
+                .with_request_id("req_explicit_override")
+                .into_response()
+        })
+        .await;
+        let explicit_bytes = explicit_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let explicit_json: serde_json::Value = serde_json::from_slice(&explicit_bytes).unwrap();
+        assert_eq!(explicit_json["error"]["requestId"], "req_explicit_override");
+    }
+
+    #[test]
+    fn api_error_outside_tokio_task_local_falls_back_cleanly_without_panicking() {
+        assert_eq!(current_request_id(), None);
+        let resp = ApiError::not_found("standalone unit call").into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

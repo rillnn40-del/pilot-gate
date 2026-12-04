@@ -227,13 +227,72 @@ test.describe("Slice 7 Real Embedded Binary — 真实 Rust pilot-gate 单包内
       expect(travRes.statusCode, `Expected 404 for ${maliciousPath}`).toBe(404);
     }
 
-    // 未知 API（含双斜杠 `/console//api/unknown`）返回结构化 404 NOT_FOUND JSON，绝不回退 SPA HTML
+    // 精确根路径 GET / 动态 307 临时重定向至 /console/，未知顶层路径 /outside-route 保持 404
+    const rootRes = await sendRawHttpRequest(serverPort, "/");
+    expect(rootRes.statusCode).toBe(307);
+    expect(rootRes.headers.location).toBe("/console/");
+    expect(rootRes.headers["cache-control"]).toBe("no-store");
+    expect(rootRes.headers["x-content-type-options"]).toBe("nosniff");
+
+    const outsideRes = await sendRawHttpRequest(serverPort, "/outside-route");
+    expect(outsideRes.statusCode).toBe(404);
+
+    // 未知 API（含双斜杠 `/console//api/unknown`）返回结构化 404 NOT_FOUND JSON，且 x-request-id 与 error.requestId 逐字节同源对齐
     for (const unknownApi of ["/console/api/does-not-exist", "/console//api/does-not-exist"]) {
       const apiRes = await sendRawHttpRequest(serverPort, unknownApi);
       expect(apiRes.statusCode).toBe(404);
       expect(String(apiRes.headers["content-type"] ?? "")).toContain("application/json");
-      const parsed = JSON.parse(apiRes.body) as { error: { code: string } };
+      const headerReqId = String(apiRes.headers["x-request-id"] ?? "");
+      expect(headerReqId).toMatch(/^req_[0-9a-f]+$/);
+      const parsed = JSON.parse(apiRes.body) as { error: { code: string; requestId: string } };
       expect(parsed.error.code).toBe("NOT_FOUND");
+      expect(parsed.error.requestId).toBe(headerReqId);
+    }
+  });
+
+  test("自定义 --admin-path /panel：GET / 动态 307 临时引导至 /panel/ 且 /outside-route 仍返回 404", async () => {
+    const panelPort = await allocateFreePort();
+    const panelDbFile = path.join(tempDir, "real_e2e_panel.db").replace(/\\/g, "/");
+    const panelProc = spawn(
+      getBinaryPath(),
+      [
+        "--dev",
+        "--bind-addr",
+        `127.0.0.1:${panelPort}`,
+        "--database-url",
+        `sqlite://${panelDbFile}?mode=rwc`,
+        "--admin-path",
+        "/panel",
+      ],
+      {
+        cwd: tempDir,
+        stdio: "ignore",
+      },
+    );
+
+    try {
+      await waitForHealthz(panelPort);
+
+      const rootRes = await sendRawHttpRequest(panelPort, "/");
+      expect(rootRes.statusCode).toBe(307);
+      expect(rootRes.headers.location).toBe("/panel/");
+      expect(rootRes.headers["cache-control"]).toBe("no-store");
+      expect(rootRes.headers["x-content-type-options"]).toBe("nosniff");
+
+      const panelHtmlRes = await sendRawHttpRequest(panelPort, "/panel/");
+      expect(panelHtmlRes.statusCode).toBe(200);
+      expect(panelHtmlRes.body).toContain('<meta name="app-admin-base" content="/panel" />');
+
+      const outsideRes = await sendRawHttpRequest(panelPort, "/outside-route");
+      expect(outsideRes.statusCode).toBe(404);
+    } finally {
+      if (!panelProc.killed) {
+        panelProc.kill();
+        await new Promise((resolve) => {
+          panelProc.once("exit", resolve);
+          setTimeout(resolve, 2_000);
+        });
+      }
     }
   });
 

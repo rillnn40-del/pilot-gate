@@ -9,7 +9,7 @@ import { pilotMockPlugin } from "./src/shared/mock/viteMockPlugin.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_PATH = (process.env.ADMIN_PATH || "/console").replace(/\/+$/, "") || "/console";
-const BACKEND_TARGET = process.env.BACKEND_TARGET || "http://127.0.0.1:3000";
+const BACKEND_TARGET = process.env.BACKEND_TARGET || "http://127.0.0.1:8080";
 
 export default defineConfig(({ command, mode }) => {
   const enableMock = command === "serve" && (mode === "mock" || process.env.MOCK !== "0");
@@ -35,7 +35,7 @@ export default defineConfig(({ command, mode }) => {
       sourcemap: false,
       rolldownOptions: {
         output: {
-          inlineDynamicImports: true,
+          codeSplitting: false,
         },
       },
     },

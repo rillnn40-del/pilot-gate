@@ -7,6 +7,7 @@
 ## 1. 平面路由与安全头契约
 
 ### 1.1 路由前缀
+- **根路径引导**：`GET /` 返回 `307 Temporary Redirect`（`Location: {ADMIN_PATH}/`，`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`）；其余未匹配顶层路径返回 `404`。
 - **健康探针**：`GET /healthz`
   - 正常：`200 OK` `{ "status": "ok", "serverNowMs": 1764842400000 }`
   - 停机排空中：`503 Service Unavailable`
@@ -314,7 +315,7 @@ X-Robots-Tag: noindex, nofollow
 | `GET /api/admin/live/sse` | 受控 SSE + `rAF` 合帧 | 实时（`15s` 心跳，`37.5s` 看门狗） | 实时流量监控 | 环形缓冲上限 `2000` 条，1Hz 零强制重排像素柱图 |
 
 ### B–H 核心架构护栏
-- **切页双 `0ms`**：TanStack Router 代码定义静态路由树（**禁 `React.lazy` / `lazyRouteComponent` / `<Outlet>` 瞬时 `<Suspense>`**）+ Vite 8 `rolldownOptions.output.inlineDynamicImports: true` 单包构建 + 导航统一使用原生 `<Link>`。
+- **切页双 `0ms`**：TanStack Router 代码定义静态路由树（**禁 `React.lazy` / `lazyRouteComponent` / `<Outlet>` 瞬时 `<Suspense>`**）+ Vite 8 `rolldownOptions.output.codeSplitting: false` 单包构建 + 导航统一使用原生 `<Link>`。
 - **四态铁律**：`[data-skeleton]` 仅在 `data === undefined && isPending` 出现；一旦有缓存数据，后台刷新与局部报错绝不闪回骨架屏。
 - **浮层退场保活**：所有 `Sheet` / `Dialog` / `AlertDialog` 将 `{ open }` 与 `{ entityId / snapshot }` 分离存储，关闭只置 `open = false`，杜绝 200ms 退场动画闪空。
 - **快捷键守卫**：`Ctrl/Cmd + K` 唤醒顶部 `14%` 锚定命令面板；`/` 聚焦当前页搜索框；数字键 `1–8` 切换侧栏主导航；当焦点处于输入控件或存在打开态模态浮层时，无修饰键快捷键一律放行。

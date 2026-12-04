@@ -20,7 +20,9 @@ use tower_http::trace::TraceLayer;
 use crate::shared::config::AppConfig;
 use crate::shared::db::DbPools;
 use crate::shared::embedded_spa::{EmbeddedSpa, SpaError};
-use crate::shared::error::{OpenAiError, extract_request_id, generate_request_id, now_ms};
+use crate::shared::error::{
+    OpenAiError, extract_request_id, generate_request_id, now_ms, scope_request_id,
+};
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -82,6 +84,24 @@ impl MakeRequestId for PilotMakeRequestId {
 struct HealthzPayload {
     status: &'static str,
     server_now_ms: i64,
+}
+
+async fn root_redirect_handler(State(state): State<AppState>) -> Response {
+    let target = format!("{}/", state.config.admin_path.trim_end_matches('/'));
+    let Ok(location) = HeaderValue::from_str(&target) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    let headers = resp.headers_mut();
+    headers.insert(header::LOCATION, location);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 async fn healthz_handler(State(state): State<AppState>) -> Response {
@@ -165,6 +185,14 @@ fn data_plane_v1_router() -> Router<AppState> {
         .fallback(v1_not_found_handler)
 }
 
+async fn scope_request_id_middleware(req: Request<axum::body::Body>, next: Next) -> Response {
+    if let Some(req_id) = extract_request_id(req.extensions()) {
+        scope_request_id(req_id, next.run(req)).await
+    } else {
+        next.run(req).await
+    }
+}
+
 pub fn build_app(state: AppState) -> Result<Router, SpaError> {
     let spa = EmbeddedSpa::new(&state.config.admin_path, state.config.dist_dir.clone())?;
     Ok(build_app_with_spa(state, spa))
@@ -174,10 +202,12 @@ pub fn build_app_with_spa(state: AppState, spa: EmbeddedSpa) -> Router {
     let console_router = spa.console_router(control_plane_api_router());
 
     Router::new()
+        .route("/", get(root_redirect_handler))
         .route("/healthz", get(healthz_handler))
         .nest("/v1", data_plane_v1_router())
         .merge(console_router)
         .with_state(state)
+        .layer(middleware::from_fn(scope_request_id_middleware))
         .layer(TraceLayer::new_for_http())
         .layer(SetSensitiveResponseHeadersLayer::new(std::iter::once(
             header::SET_COOKIE,

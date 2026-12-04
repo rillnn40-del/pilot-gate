@@ -496,12 +496,31 @@ where
 /// Builds a shared `reqwest::Client` hardened against redirect smuggling, ambient proxy bypass,
 /// and connect-layer DNS rebinding. Fails closed if initialization fails.
 pub fn build_ssrf_safe_http_client(allow_private: bool) -> Result<reqwest::Client, reqwest::Error> {
+    build_ssrf_safe_http_client_with_resolver(allow_private, TokioDnsResolver)
+}
+
+pub fn build_ssrf_safe_http_client_with_resolver<R>(
+    allow_private: bool,
+    resolver: R,
+) -> Result<reqwest::Client, reqwest::Error>
+where
+    R: DnsResolver + 'static,
+{
+    // Deliberately use the pure-Rust/MSVC `ring` provider so builds never require external
+    // `cmake`/`nasm` (`aws-lc-sys`); rustls 0.23.48+ marks `ring::default_provider` deprecated
+    // solely because `ring` omits post-quantum ML-KEM key exchange.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(Arc::new(SsrfSafeDnsResolver::new(allow_private)))
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver::with_resolver(
+            allow_private,
+            resolver,
+        )))
         .build()
 }
 
@@ -795,5 +814,83 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(nx_err, SsrfError::DnsResolutionFailed { .. }));
+    }
+
+    #[tokio::test]
+    async fn rustls_http_client_initializes_tls_provider_and_enforces_connect_layer_ssrf_guard() {
+        use std::error::Error as _;
+        use tokio::io::AsyncReadExt as _;
+
+        // 1. Default production client builds cleanly (repeatedly/idempotently) with rustls + ring
+        let prod_client = build_ssrf_safe_http_client(false).unwrap();
+        let prod_client_again = build_ssrf_safe_http_client(false).unwrap();
+        drop(prod_client_again);
+
+        let localhost_err = prod_client
+            .get("https://localhost/v1/models")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(localhost_err.is_connect());
+
+        // 2. Custom StaticResolver with allow_private=false blocks HTTPS DNS rebinding at connect layer
+        let rebind_resolver =
+            StaticResolver::new().with_ips("rebind-https.attacker.example", &["127.0.0.1"], 443);
+        let guarded_client =
+            build_ssrf_safe_http_client_with_resolver(false, rebind_resolver).unwrap();
+        let rebind_err = guarded_client
+            .get("https://rebind-https.attacker.example/v1/models")
+            .send()
+            .await
+            .unwrap_err();
+
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = rebind_err.source();
+        let mut saw_ssrf_block = false;
+        while let Some(cause) = cursor {
+            if let Some(ssrf_err) = cause.downcast_ref::<SsrfError>() {
+                assert!(matches!(
+                    ssrf_err,
+                    SsrfError::BlockedPrivateOrLoopbackIp(ip) if ip == &IpAddr::V4(Ipv4Addr::LOCALHOST)
+                ));
+                saw_ssrf_block = true;
+                break;
+            }
+            cursor = cause.source();
+        }
+        assert!(
+            saw_ssrf_block,
+            "expected HTTPS request to fail strictly due to SsrfSafeDnsResolver block, got: {rebind_err:?}"
+        );
+
+        // 3. When allow_private=true, HTTPS connection reaches rustls TlsConnector and emits TLS ClientHello (0x16)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut first_record_header = [0_u8; 3];
+            socket.read_exact(&mut first_record_header).await.unwrap();
+            first_record_header
+        });
+
+        let tls_probe_resolver =
+            StaticResolver::new().with_ips("tls-probe.example", &["127.0.0.1"], port);
+        let private_client =
+            build_ssrf_safe_http_client_with_resolver(true, tls_probe_resolver).unwrap();
+        let _ = private_client
+            .get(format!("https://tls-probe.example:{port}/v1/models"))
+            .send()
+            .await
+            .unwrap_err();
+
+        let tls_header = accept_task.await.unwrap();
+        // TLS Handshake record content_type == 0x16 (22), major version == 0x03
+        assert_eq!(
+            tls_header[0], 0x16,
+            "expected TLS ClientHello handshake record"
+        );
+        assert_eq!(
+            tls_header[1], 0x03,
+            "expected TLS record major version 0x03"
+        );
     }
 }
