@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -43,10 +44,13 @@ pub(super) struct RedeemedOutcome {
     pub ledger_item: LedgerEntryDto,
 }
 
+static LEDGER_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn generate_ledger_id() -> String {
-    let mut bytes = [0_u8; 8];
+    let seq = LEDGER_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0_u8; 4];
     rand::rng().fill(&mut bytes);
-    format!("ldg_{}", hex::encode(bytes))
+    format!("ldg_{seq:016x}_{}", hex::encode(bytes))
 }
 
 pub(super) async fn redeem_code(
@@ -55,9 +59,8 @@ pub(super) async fn redeem_code(
     normalized_code: &str,
     now_ms: i64,
 ) -> Result<RedeemedOutcome, ApiError> {
-    let ledger_id = generate_ledger_id();
-
     let mut tx = db.begin_immediate().await?;
+    let ledger_id = generate_ledger_id();
 
     let maybe_row = sqlx::query(
         "SELECT amount_nano_usd, batch_tag, redeemed_by, expires_at_ms
@@ -163,9 +166,8 @@ pub(super) async fn admin_adjust_user_balance(
     note: &str,
     now_ms: i64,
 ) -> Result<AdminUserDto, ApiError> {
-    let ledger_id = generate_ledger_id();
-
     let mut tx = db.begin_immediate().await?;
+    let ledger_id = generate_ledger_id();
     let updated_user =
         auth::apply_balance_delta_in_tx(&mut tx, target_user_id, delta_nano_usd, now_ms).await?;
 
@@ -473,6 +475,47 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["ldg_c", "ldg_z", "ldg_b", "ldg_a"]);
+
+        db.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_ledger_commits_always_sort_newest_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("ledger_order.db");
+        let db = DbPools::connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+        db.run_migrations().await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO users (id, email, display_name, password_hash, role, status, balance_nano_usd, created_at_ms, updated_at_ms)
+             VALUES ('u_admin', 'admin@pilot.local', 'Admin', 'h', 'admin', 'active', 0, 100, 100),
+                    ('u_1', 'u1@pilot.local', 'U1', 'h', 'user', 'active', 0, 100, 100)",
+        )
+        .execute(&db.writer)
+        .await
+        .unwrap();
+
+        for seq in 0..32_i64 {
+            admin_adjust_user_balance(
+                &db,
+                "u_admin",
+                "u_1",
+                1_000,
+                &format!("adj_{seq:02}"),
+                5_000,
+            )
+            .await
+            .unwrap();
+        }
+
+        let entries = list_user_recent_ledger(&db.reader, "u_1", 50)
+            .await
+            .unwrap();
+        let notes: Vec<String> = entries.into_iter().map(|e| e.note).collect();
+        let expected: Vec<String> = (0..32_i64).rev().map(|s| format!("adj_{s:02}")).collect();
+        assert_eq!(notes, expected);
 
         db.shutdown().await.unwrap();
     }

@@ -6,6 +6,8 @@
 //! - Single writer lock (`BEGIN IMMEDIATE`) executes 5 narrow cross-slice SQL helpers and commits
 //!   immediately, then broadcasts the redacted `RecordedLiveRequest` to `LiveTrafficHub`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rand::Rng as _;
 
 use super::domain::ExactTokenUsage;
@@ -65,19 +67,19 @@ pub(super) struct FailedProxyLogInput {
     pub failover_attempts: i64,
 }
 
+static USAGE_LOG_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn generate_usage_log_id() -> String {
-    let mut bytes = [0_u8; 8];
+    let seq = USAGE_LOG_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0_u8; 4];
     rand::rng().fill(&mut bytes);
-    format!("ulg_{}", hex::encode(bytes))
+    format!("ulg_{seq:016x}_{}", hex::encode(bytes))
 }
 
 pub(super) async fn settle_completed_request(
     state: &AppState,
     input: SettlementInput,
 ) -> Result<SettlementOutcome, ApiError> {
-    let usage_log_id = generate_usage_log_id();
-    let settled_at_ms = now_ms();
-
     let (prompt_tokens, cached_tokens, completion_tokens, is_estimated_usage) =
         match input.exact_usage {
             Some(u) => (
@@ -116,6 +118,8 @@ pub(super) async fn settle_completed_request(
     let delta_nano_usd = cost_nano_usd.saturating_neg();
 
     let mut tx = state.db.begin_immediate().await?;
+    let usage_log_id = generate_usage_log_id();
+    let settled_at_ms = now_ms();
     let updated_user =
         auth::apply_balance_delta_in_tx(&mut tx, &input.user_id, delta_nano_usd, settled_at_ms)
             .await?;
@@ -214,11 +218,11 @@ pub(super) async fn record_failed_proxy_attempt(
     state: &AppState,
     input: FailedProxyLogInput,
 ) -> Result<(), ApiError> {
-    let usage_log_id = generate_usage_log_id();
-    let created_at_ms = now_ms();
     let duration_clamped = input.duration_ms.max(0);
 
     let mut tx = state.db.begin_immediate().await?;
+    let usage_log_id = generate_usage_log_id();
+    let created_at_ms = now_ms();
     let key_existed = keys::virtual_key_exists_in_tx(&mut tx, &input.virtual_key_id).await?;
     let log_entry = NewUsageLog {
         id: usage_log_id.clone(),
