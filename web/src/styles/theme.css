@@ -1,0 +1,422 @@
+@import "tailwindcss";
+@import "tw-animate-css"; /* shadcn 浮层进出场类，可选 */
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * 字体声明：
+ * - 拉丁字母与数字随构建产物分发，中文回退到系统字体（零外部 CDN 请求）。
+ * - url("@fontsource-variable/...") 写法在 Vite 下直接打包为本地静态 woff2。
+ */
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/inter/files/inter-latin-opsz-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2")
+    format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Departure Mono";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400;
+  src: url("../assets/fonts/DepartureMono-Regular.woff2") format("woff2");
+}
+
+/* ---------- 不随主题变化的令牌 ---------- */
+@theme {
+  --font-sans: "Inter Variable", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", ui-monospace, Menlo, Consolas, "PingFang SC",
+    "Microsoft YaHei", monospace;
+  --font-pixel: "Departure Mono", "JetBrains Mono Variable", ui-monospace, monospace;
+
+  --text-*: initial;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.375rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.75rem;
+  --text-2xl--line-height: 2.125rem;
+  --text-hero: 2.75rem;
+  --text-hero--line-height: 3rem;
+  --text-pixel: 11px;
+  --text-pixel--line-height: 16px;
+  --text-pixel-lg: 22px;
+  --text-pixel-lg--line-height: 28px;
+
+  --font-weight-*: initial;
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --radius-*: initial;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-2xl: 20px;
+
+  --shadow-*: initial;
+
+  --color-*: initial;
+  --color-black: #000;
+  --color-white: #fff;
+  --color-sun-1: #ffd800;
+  --color-sun-2: #ffaf00;
+  --color-sun-3: #ff8205;
+  --color-sun-4: #fa500f;
+  --color-sun-5: #e10500;
+  --color-on-sun: #1a1714;
+}
+
+/* ---------- 随主题变化的令牌 ---------- */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--color-sun-1);
+  --color-chart-2: var(--color-sun-2);
+  --color-chart-3: var(--color-sun-3);
+  --color-chart-4: var(--color-sun-4);
+  --color-chart-5: var(--color-sun-5);
+
+  --color-sunken: var(--sunken);
+  --color-ink: var(--foreground);
+  --color-ink-2: var(--ink-2);
+  --color-faint: var(--faint);
+  --color-line-strong: var(--line-strong);
+  --color-brand: var(--brand);
+  --color-ok: var(--ok);
+  --color-ok-dot: var(--ok-dot);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-dot: var(--warn-dot);
+  --color-warn-soft: var(--warn-soft);
+  --color-err: var(--err);
+  --color-err-dot: var(--err-dot);
+  --color-err-soft: var(--err-soft);
+  --color-code: var(--code);
+  --color-code-ink: var(--code-ink);
+  --color-code-line: var(--code-line);
+  --color-code-str: var(--code-str);
+  --color-code-key: var(--code-key);
+  --color-code-kw: var(--code-kw);
+  --color-code-flag: var(--code-flag);
+
+  --color-avatar-1: var(--avatar-1);
+  --color-avatar-2: var(--avatar-2);
+  --color-avatar-3: var(--avatar-3);
+  --color-avatar-4: var(--avatar-4);
+  --color-avatar-5: var(--avatar-5);
+
+  --shadow-card: var(--card-shadow);
+  --shadow-pop: var(--pop-shadow);
+  --shadow-modal: var(--modal-shadow);
+}
+
+:root {
+  --background: #faf5ec;
+  --foreground: #1a1714;
+  --card: #ffffff;
+  --card-foreground: #1a1714;
+  --popover: #ffffff;
+  --popover-foreground: #1a1714;
+  --primary: #1a1714;
+  --primary-foreground: #faf5ec;
+  --secondary: #f2ebdf;
+  --secondary-foreground: #1a1714;
+  --muted: #f2ebdf;
+  --muted-foreground: #6f675c;
+  --accent: rgb(26 23 20 / 0.06);
+  --accent-foreground: #1a1714;
+  /* 分格进度条未点亮格子（PixelMeter 内核读取），与 --accent 同值 */
+  --cell-off: var(--accent);
+  --destructive: #c81e4a;
+  --border: #ece4d6;
+  --input: #dbd1c1;
+  --ring: #ff8205;
+
+  --sunken: #f2ebdf;
+  --ink-2: #45403a;
+  --faint: #7d756a; /* 白色输入框上的占位符正好 4.54:1 */
+  --line-strong: #dbd1c1;
+  --brand: #c2410c;
+  --ok: #167a3e;
+  --ok-dot: #22c55e;
+  --ok-soft: #e6f5eb;
+  --warn: #a24d08;
+  --warn-dot: #f59e0b;
+  --warn-soft: #fff3d6;
+  --err: #c81e4a;
+  --err-dot: #e11d48;
+  --err-soft: #fdebef;
+  --code: #1b1815;
+  --code-ink: #ece8e2;
+  --code-line: #2c2823;
+  /* 代码块暖系语法高亮（在浅/深主题的 --code 上均 >= 4.5:1） */
+  --code-str: #ffd27a;
+  --code-key: #ff9f5a;
+  --code-kw: #ffd800;
+  --code-flag: #9fd3ff;
+
+  /* 5 色头像字色（与 bg-sun-1..5 浅底配对，全部 >= 4.5:1） */
+  --avatar-1: #7a5a00;
+  --avatar-2: #7a4a00;
+  --avatar-3: #8a3d00;
+  --avatar-4: #9a2f05;
+  --avatar-5: #a10400;
+
+  --card-shadow: 0 0 0 1px rgb(26 23 20 / 0.05), 0 1px 2px rgb(26 23 20 / 0.04);
+  --pop-shadow: 0 0 0 1px rgb(26 23 20 / 0.06), 0 12px 32px -8px rgb(26 23 20 / 0.18),
+    0 2px 6px rgb(26 23 20 / 0.06);
+  --modal-shadow: 0 0 0 1px rgb(26 23 20 / 0.06), 0 32px 80px -16px rgb(26 23 20 / 0.35);
+
+  --gradient-sun: linear-gradient(90deg, #ffd800 0%, #ffaf00 25%, #ff8205 50%, #fa500f 75%, #e10500 100%);
+  --gradient-cta: linear-gradient(100deg, #ffd23c 0%, #ffaf00 28%, #ff8205 64%, #fa500f 100%);
+
+  /* ---------- L4 tactile-console-motion 落日暖纸动效档案 ---------- */
+  --motion-ease-main: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --motion-ease-default: cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-out-soft: var(--motion-ease-main);
+  --skeleton-base: var(--accent);
+  --skeleton-highlight: color-mix(in oklab, var(--foreground) 11%, transparent);
+  --track-off: var(--accent);
+}
+
+.dark {
+  --background: #0f0d0b;
+  --foreground: #f5f1ea;
+  --card: #181512;
+  --card-foreground: #f5f1ea;
+  --popover: #1e1a16;
+  --popover-foreground: #f5f1ea;
+  --primary: #f5f1ea;
+  --primary-foreground: #181512;
+  --secondary: #211d19;
+  --secondary-foreground: #f5f1ea;
+  --muted: #211d19;
+  --muted-foreground: #a39b90;
+  --accent: rgb(245 241 234 / 0.08);
+  --accent-foreground: #f5f1ea;
+  --destructive: #fb7185;
+  --border: #2a2520;
+  --input: #3a342d;
+  --ring: #ff8205;
+
+  --sunken: #211d19;
+  --ink-2: #d6d0c6;
+  --faint: #8c8479;
+  --line-strong: #3a342d;
+  --brand: #ff8a4c;
+  --ok: #4ade80;
+  --ok-dot: #4ade80;
+  --ok-soft: rgb(74 222 128 / 0.12);
+  --warn: #fbbf24;
+  --warn-dot: #fbbf24;
+  --warn-soft: rgb(251 191 36 / 0.12);
+  --err: #fb7185;
+  --err-dot: #fb7185;
+  --err-soft: rgb(251 113 133 / 0.13);
+  --code: #0a0908;
+  --code-ink: #ece8e2;
+  --code-line: #24201c;
+
+  --avatar-1: #ffd800;
+  --avatar-2: #ffaf00;
+  --avatar-3: #ff8205;
+  --avatar-4: #ff8a4c;
+  --avatar-5: #ff6a5c;
+
+  --card-shadow: 0 0 0 1px rgb(245 241 234 / 0.06);
+  --pop-shadow: 0 0 0 1px rgb(245 241 234 / 0.09), 0 16px 40px -8px rgb(0 0 0 / 0.6);
+  --modal-shadow: 0 0 0 1px rgb(245 241 234 / 0.09), 0 40px 100px -16px rgb(0 0 0 / 0.75);
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--border);
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  html {
+    color-scheme: light;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    min-height: 100dvh;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+    font-optical-sizing: auto;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--color-sun-3) 32%, transparent);
+  }
+
+  button:not(:disabled):not([aria-disabled="true"]),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+  }
+}
+
+/* ---------- 静态品牌工具类 ---------- */
+@utility bg-sun {
+  background-image: var(--gradient-sun);
+}
+
+@utility bg-cta {
+  background-image: var(--gradient-cta);
+}
+
+@utility text-sun {
+  background-image: var(--gradient-sun);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@utility surface {
+  background: var(--card);
+  color: var(--card-foreground);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--card-shadow);
+}
+
+@utility eyebrow {
+  font-family: var(--font-pixel);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  /* 整数像素字距，确保 11px Departure Mono 保持整像素对齐 */
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+@utility pixelated {
+  image-rendering: pixelated;
+  shape-rendering: crispEdges;
+}
+
+/* ---------- L4 动效关键帧、工具类与全局减少动态效果降级 ---------- */
+@keyframes shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@utility skeleton-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--skeleton-base) 0%,
+    var(--skeleton-highlight) 50%,
+    var(--skeleton-base) 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+}
+
+@keyframes pixel-in {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}
+
+@utility animate-pixel-in {
+  animation: pixel-in 0.32s var(--motion-ease-main, var(--ease-out-soft)) backwards;
+}
+
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@utility reveal {
+  animation: reveal 0.32s var(--motion-ease-main, var(--ease-out-soft)) backwards;
+  animation-delay: calc(var(--i, 0) * 50ms);
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@utility view-enter {
+  animation: view-in 0.18s var(--motion-ease-main, var(--ease-out-soft)) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

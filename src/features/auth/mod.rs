@@ -1,0 +1,72 @@
+//! Multi-tenant invite registration, session cookies, CSRF guard, and `/api/bootstrap`.
+//! Sole owner of `users`, `sessions`, and `invite_codes` SQLite tables.
+
+mod domain;
+mod http;
+mod limiter;
+mod repo;
+
+pub use domain::{UserRole, UserStatus};
+pub use http::{AdminUser, AuthRejection, AuthUser, router, verify_csrf_headers};
+pub use limiter::{AuthRateLimiter, REDEEM_USER_RPM};
+pub use repo::BootstrapError;
+
+use sqlx::{SqliteConnection, SqlitePool};
+
+use crate::shared::config::AppConfig;
+use crate::shared::db::DbPools;
+use crate::shared::error::ApiError;
+
+pub async fn ensure_bootstrap_accounts(
+    config: &AppConfig,
+    db: &DbPools,
+) -> Result<(), BootstrapError> {
+    repo::ensure_bootstrap_accounts(config, db).await
+}
+
+pub(crate) use repo::{AdminUserDto, InviteCodeDto};
+
+pub(crate) async fn apply_balance_delta_in_tx(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    delta_nano_usd: i64,
+    now_ms: i64,
+) -> Result<AdminUserDto, ApiError> {
+    repo::apply_balance_delta_in_tx(conn, user_id, delta_nano_usd, now_ms).await
+}
+
+pub(crate) async fn get_user_balance_and_status(
+    reader: &SqlitePool,
+    user_id: &str,
+) -> Result<Option<(UserStatus, i64)>, sqlx::Error> {
+    repo::get_user_balance_and_status(reader, user_id).await
+}
+
+pub(crate) async fn list_users(reader: &SqlitePool) -> Result<Vec<AdminUserDto>, ApiError> {
+    repo::list_users(reader).await
+}
+
+pub(crate) async fn set_user_status(
+    db: &DbPools,
+    actor_admin_id: &str,
+    target_user_id: &str,
+    status: UserStatus,
+    now_ms: i64,
+) -> Result<AdminUserDto, ApiError> {
+    repo::set_user_status(db, actor_admin_id, target_user_id, status, now_ms).await
+}
+
+pub(crate) async fn issue_invite_codes(
+    db: &DbPools,
+    created_by: &str,
+    count: usize,
+    note: &str,
+    expires_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<Vec<InviteCodeDto>, ApiError> {
+    repo::issue_invite_codes(db, created_by, count, note, expires_at_ms, now_ms).await
+}
+
+pub(crate) async fn list_invite_codes(reader: &SqlitePool) -> Result<Vec<InviteCodeDto>, ApiError> {
+    repo::list_invite_codes(reader).await
+}

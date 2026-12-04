@@ -1,0 +1,17 @@
+/target
+web/node_modules
+web/dist
+web/playwright-report
+web/test-results
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
