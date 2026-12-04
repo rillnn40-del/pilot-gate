@@ -1,0 +1,33 @@
+services:
+  pilot-gate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pilot-gate:latest
+    container_name: pilot-gate
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${PILOT_HOST_PORT:-8080}:8080"
+    environment:
+      PILOT_BIND_ADDR: "0.0.0.0:8080"
+      PILOT_DATABASE_URL: "sqlite:///data/pilot-gate.db?mode=rwc"
+      PILOT_ADMIN_PATH: "${PILOT_ADMIN_PATH:-/console}"
+      PILOT_COOKIE_SECURE: "${PILOT_COOKIE_SECURE:-true}"
+      PILOT_ALLOW_PRIVATE_UPSTREAM: "${PILOT_ALLOW_PRIVATE_UPSTREAM:-false}"
+      PILOT_TRUSTED_PROXIES: "${PILOT_TRUSTED_PROXIES:-}"
+      PILOT_MAX_USER_INFLIGHT: "${PILOT_MAX_USER_INFLIGHT:-16}"
+      PILOT_INFLIGHT_RESERVE_NANO_USD: "${PILOT_INFLIGHT_RESERVE_NANO_USD:-10000000}"
+      PILOT_LOG_RETENTION_DAYS: "${PILOT_LOG_RETENTION_DAYS:-30}"
+      PILOT_LOG_FORMAT: "${PILOT_LOG_FORMAT:-json}"
+      PILOT_MASTER_KEY: "${PILOT_MASTER_KEY:?Set PILOT_MASTER_KEY in .env (e.g. openssl rand -base64 32)}"
+      PILOT_ADMIN_EMAIL: "${PILOT_ADMIN_EMAIL:?Set PILOT_ADMIN_EMAIL in .env}"
+      PILOT_ADMIN_PASSWORD: "${PILOT_ADMIN_PASSWORD:?Set PILOT_ADMIN_PASSWORD in .env}"
+    volumes:
+      - pilot_data:/data
+    # Note: The runtime image uses `gcr.io/distroless/cc-debian12:nonroot` (no shell/curl inside the container).
+    # Configure your reverse proxy, orchestrator, or host monitor to probe HTTP `GET http://127.0.0.1:8080/healthz`
+    # (returns `200 OK` when healthy and `503 Service Unavailable` immediately upon SIGTERM drain).
+
+volumes:
+  pilot_data:

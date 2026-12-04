@@ -1,0 +1,26 @@
+# Rust & Cargo build artifacts
+/target
+
+# Frontend dependencies, build output & E2E artifacts
+/web/node_modules
+/web/dist
+/web/playwright-report
+/web/test-results
+
+# Local SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+
+# Secrets, certificates & VCS metadata
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.git
+.github
+.DS_Store
+Thumbs.db
