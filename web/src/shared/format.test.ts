@@ -4,6 +4,7 @@ import { validateNumericDraftString } from "../components/ui/input";
 import {
   ceilTokenCostNanoUsd,
   copyText,
+  formatBrandWordmark,
   formatInteger,
   formatLatencyMs,
   formatNanoUsd,
@@ -15,6 +16,8 @@ import {
   recordServerTime,
   resetClockOffset,
   resolveAdminBasePath,
+  resolveSiteName,
+  resolveTurnstileSiteKey,
 } from "./format";
 
 describe("format.ts — 定点纳美元算术与缺失值安全格式化", () => {
@@ -183,6 +186,18 @@ describe("format.ts — 定点纳美元算术与缺失值安全格式化", () =>
     expect(resolveAdminBasePath("__ADMIN_PATH__", "/console/")).toBe("/console");
     expect(resolveAdminBasePath("/custom-gate/", "/console/")).toBe("/custom-gate");
     expect(resolveAdminBasePath("", "/")).toBe("/console");
+
+    // 动态站点名与 Turnstile Site Key 解析（忽略未替换占位符）
+    expect(resolveSiteName("__SITE_NAME__", "")).toBe("Pilot Gate");
+    expect(resolveSiteName("  Yuara API  ", "")).toBe("Yuara API");
+    expect(resolveSiteName("", "Custom Gate")).toBe("Custom Gate");
+    expect(formatBrandWordmark("Pilot Gate")).toBe("PILOT GATE");
+    expect(formatBrandWordmark("Yuara API")).toBe("Yuara API");
+
+    expect(resolveTurnstileSiteKey("__TURNSTILE_SITE_KEY__", "")).toBeNull();
+    expect(resolveTurnstileSiteKey("   ", "")).toBeNull();
+    expect(resolveTurnstileSiteKey(" 0x4AAAAAAA_TestKey ", "")).toBe("0x4AAAAAAA_TestKey");
+    expect(resolveTurnstileSiteKey("", "0x4AAAAAAA_EnvKey")).toBe("0x4AAAAAAA_EnvKey");
   });
 
   it("W7: validateNumericDraftString 严格拦截空串、多小数点、越界与超长小数位，合法值精确返回", () => {

@@ -11,6 +11,21 @@ use url::{Host, Url};
 const DEV_MASTER_KEY: [u8; 32] = *b"pilot-gate-local-dev-master-key!";
 const DEV_ADMIN_EMAIL: &str = "admin@pilot.local";
 const DEV_ADMIN_PASSWORD: &str = "pilot-admin-dev";
+pub const DEFAULT_SITE_NAME: &str = "Pilot Gate";
+
+const CLOUDFLARE_DUMMY_TURNSTILE_SITE_KEYS: &[&str] = &[
+    "1x00000000000000000000AA",
+    "2x00000000000000000000AB",
+    "1x00000000000000000000BB",
+    "2x00000000000000000000BB",
+    "3x00000000000000000000FF",
+];
+
+const CLOUDFLARE_DUMMY_TURNSTILE_SECRET_KEYS: &[&str] = &[
+    "1x0000000000000000000000000000000AA",
+    "2x0000000000000000000000000000000AA",
+    "3x0000000000000000000000000000000AA",
+];
 
 const WEAK_MASTER_KEYS: &[&str] = &[
     "changeme",
@@ -53,6 +68,9 @@ pub enum ConfigError {
     InvalidMaxUserInflight(usize),
     InvalidInflightReserveNanoUsd(i64),
     InvalidLogRetentionDays(u32),
+    InvalidSiteName(String),
+    IncompleteTurnstileConfig(&'static str),
+    InvalidTurnstileConfig(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -108,6 +126,14 @@ impl fmt::Display for ConfigError {
                 f,
                 "PILOT_LOG_RETENTION_DAYS ({val}) must be between 0 and 3650"
             ),
+            Self::InvalidSiteName(reason) => write!(f, "invalid PILOT_SITE_NAME: {reason}"),
+            Self::IncompleteTurnstileConfig(missing) => write!(
+                f,
+                "incomplete Turnstile configuration: {missing} must be set when the paired Turnstile key is configured"
+            ),
+            Self::InvalidTurnstileConfig(reason) => {
+                write!(f, "invalid Turnstile configuration: {reason}")
+            }
         }
     }
 }
@@ -288,6 +314,15 @@ pub struct CliArgs {
 
     #[arg(long, env = "PILOT_LOG_RETENTION_DAYS", default_value_t = 30)]
     pub log_retention_days: u32,
+
+    #[arg(long, env = "PILOT_SITE_NAME")]
+    pub site_name: Option<String>,
+
+    #[arg(long, env = "PILOT_TURNSTILE_SITE_KEY")]
+    pub turnstile_site_key: Option<String>,
+
+    #[arg(long, env = "PILOT_TURNSTILE_SECRET_KEY", hide_env_values = true)]
+    pub turnstile_secret_key: Option<String>,
 }
 
 impl Default for CliArgs {
@@ -308,6 +343,9 @@ impl Default for CliArgs {
             max_user_inflight: 16,
             inflight_reserve_nano_usd: 10_000_000,
             log_retention_days: 30,
+            site_name: None,
+            turnstile_site_key: None,
+            turnstile_secret_key: None,
         }
     }
 }
@@ -329,6 +367,9 @@ pub struct AppConfig {
     pub max_user_inflight: usize,
     pub inflight_reserve_nano_usd: i64,
     pub log_retention_days: u32,
+    pub site_name: String,
+    pub turnstile_site_key: Option<String>,
+    pub turnstile_secret_key: Option<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -358,6 +399,12 @@ impl fmt::Debug for AppConfig {
             .field("max_user_inflight", &self.max_user_inflight)
             .field("inflight_reserve_nano_usd", &self.inflight_reserve_nano_usd)
             .field("log_retention_days", &self.log_retention_days)
+            .field("site_name", &self.site_name)
+            .field("turnstile_site_key", &self.turnstile_site_key)
+            .field(
+                "turnstile_secret_key",
+                &self.turnstile_secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -396,6 +443,12 @@ impl AppConfig {
                 args.log_retention_days,
             ));
         }
+        let site_name = parse_site_name(args.site_name.as_deref())?;
+        let (turnstile_site_key, turnstile_secret_key) = parse_turnstile_config(
+            args.turnstile_site_key.as_deref(),
+            args.turnstile_secret_key.as_deref(),
+            args.dev,
+        )?;
         let cookie_secure = args.cookie_secure.unwrap_or(!args.dev);
 
         let admin_email = non_empty_trimmed(args.admin_email).or_else(|| {
@@ -429,6 +482,9 @@ impl AppConfig {
             max_user_inflight: args.max_user_inflight,
             inflight_reserve_nano_usd: args.inflight_reserve_nano_usd,
             log_retention_days: args.log_retention_days,
+            site_name,
+            turnstile_site_key,
+            turnstile_secret_key,
         })
     }
 
@@ -452,6 +508,70 @@ impl AppConfig {
                 }
                 Ok(Some(BootstrapAdmin { email, password }))
             }
+        }
+    }
+}
+
+fn parse_site_name(raw: Option<&str>) -> Result<String, ConfigError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_SITE_NAME.to_string());
+    };
+    if trimmed.chars().count() > 64 {
+        return Err(ConfigError::InvalidSiteName(
+            "must not exceed 64 characters".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ConfigError::InvalidSiteName(
+            "must not contain control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_turnstile_config(
+    site_raw: Option<&str>,
+    secret_raw: Option<&str>,
+    dev_mode: bool,
+) -> Result<(Option<String>, Option<String>), ConfigError> {
+    let site = site_raw.map(str::trim).filter(|s| !s.is_empty());
+    let secret = secret_raw.map(str::trim).filter(|s| !s.is_empty());
+
+    match (site, secret) {
+        (None, None) => Ok((None, None)),
+        (Some(_), None) => Err(ConfigError::IncompleteTurnstileConfig(
+            "PILOT_TURNSTILE_SECRET_KEY",
+        )),
+        (None, Some(_)) => Err(ConfigError::IncompleteTurnstileConfig(
+            "PILOT_TURNSTILE_SITE_KEY",
+        )),
+        (Some(site_key), Some(secret_key)) => {
+            if site_key.len() > 128
+                || !site_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(ConfigError::InvalidTurnstileConfig(
+                    "PILOT_TURNSTILE_SITE_KEY must contain only ASCII [A-Za-z0-9._-] (max 128 bytes)"
+                        .to_string(),
+                ));
+            }
+            if secret_key.len() > 256 || secret_key.chars().any(|c| !c.is_ascii_graphic()) {
+                return Err(ConfigError::InvalidTurnstileConfig(
+                    "PILOT_TURNSTILE_SECRET_KEY must contain only printable non-whitespace ASCII (max 256 bytes)"
+                        .to_string(),
+                ));
+            }
+            if !dev_mode
+                && (CLOUDFLARE_DUMMY_TURNSTILE_SITE_KEYS.contains(&site_key)
+                    || CLOUDFLARE_DUMMY_TURNSTILE_SECRET_KEYS.contains(&secret_key))
+            {
+                return Err(ConfigError::InvalidTurnstileConfig(
+                    "Cloudflare dummy Turnstile testing keys are forbidden outside --dev mode"
+                        .to_string(),
+                ));
+            }
+            Ok((Some(site_key.to_string()), Some(secret_key.to_string())))
         }
     }
 }
@@ -716,6 +836,9 @@ mod tests {
             max_user_inflight: 16,
             inflight_reserve_nano_usd: 10_000_000,
             log_retention_days: 30,
+            site_name: None,
+            turnstile_site_key: None,
+            turnstile_secret_key: None,
         }
     }
 
@@ -992,5 +1115,113 @@ mod tests {
                 "error display leaked proxy secret for '{bad_proxy}': {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn site_name_defaults_validates_and_trims() {
+        let default_cfg = AppConfig::from_cli_args(prod_base_args()).unwrap();
+        assert_eq!(default_cfg.site_name, "Pilot Gate");
+
+        let mut custom = prod_base_args();
+        custom.site_name = Some("  Yuara API  ".to_string());
+        let cfg = AppConfig::from_cli_args(custom).unwrap();
+        assert_eq!(cfg.site_name, "Yuara API");
+
+        let mut blank = prod_base_args();
+        blank.site_name = Some("   ".to_string());
+        assert_eq!(
+            AppConfig::from_cli_args(blank).unwrap().site_name,
+            "Pilot Gate"
+        );
+
+        let mut ctrl = prod_base_args();
+        ctrl.site_name = Some("Yuara\nAPI".to_string());
+        assert!(matches!(
+            AppConfig::from_cli_args(ctrl).unwrap_err(),
+            ConfigError::InvalidSiteName(_)
+        ));
+
+        let mut too_long = prod_base_args();
+        too_long.site_name = Some("A".repeat(65));
+        assert!(matches!(
+            AppConfig::from_cli_args(too_long).unwrap_err(),
+            ConfigError::InvalidSiteName(_)
+        ));
+    }
+
+    #[test]
+    fn turnstile_config_requires_pair_validates_charset_and_redacts_secret() {
+        // Both unset -> disabled
+        let off = AppConfig::from_cli_args(prod_base_args()).unwrap();
+        assert_eq!(off.turnstile_site_key, None);
+        assert_eq!(off.turnstile_secret_key, None);
+
+        // Only site key -> fail-closed
+        let mut only_site = prod_base_args();
+        only_site.turnstile_site_key = Some("0x4AAAAAAA_valid_site_key".to_string());
+        assert!(matches!(
+            AppConfig::from_cli_args(only_site).unwrap_err(),
+            ConfigError::IncompleteTurnstileConfig(_)
+        ));
+
+        // Only secret key -> fail-closed
+        let mut only_secret = prod_base_args();
+        only_secret.turnstile_secret_key = Some("0x4AAAAAAA_secret_value".to_string());
+        assert!(matches!(
+            AppConfig::from_cli_args(only_secret).unwrap_err(),
+            ConfigError::IncompleteTurnstileConfig(_)
+        ));
+
+        // Invalid characters in site key (prevents HTML attribute / CSP injection)
+        for bad_site in [
+            "0x4AAA\" onload=alert(1)",
+            "0x4AAA; script-src 'unsafe-inline'",
+            "0x4AAA\r\nX-Injected: 1",
+        ] {
+            let mut bad = prod_base_args();
+            bad.turnstile_site_key = Some(bad_site.to_string());
+            bad.turnstile_secret_key = Some("0x4AAAAAAA_valid_secret".to_string());
+            assert!(matches!(
+                AppConfig::from_cli_args(bad).unwrap_err(),
+                ConfigError::InvalidTurnstileConfig(_)
+            ));
+        }
+
+        // Valid pair -> enabled and secret redacted in Debug
+        let mut valid = prod_base_args();
+        valid.turnstile_site_key = Some(" 0x4AAAAAAA_Site-Key.01 ".to_string());
+        valid.turnstile_secret_key = Some(" 0x4AAAAAAA_SuperSecretKey99 ".to_string());
+        let cfg = AppConfig::from_cli_args(valid).unwrap();
+        assert_eq!(
+            cfg.turnstile_site_key.as_deref(),
+            Some("0x4AAAAAAA_Site-Key.01")
+        );
+        assert_eq!(
+            cfg.turnstile_secret_key.as_deref(),
+            Some("0x4AAAAAAA_SuperSecretKey99")
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("SuperSecretKey99"),
+            "Debug output leaked turnstile_secret_key: {dbg}"
+        );
+
+        // Production mode rejects Cloudflare always-pass/always-fail dummy testing keys
+        let mut prod_dummy = prod_base_args();
+        prod_dummy.turnstile_site_key = Some("1x00000000000000000000AA".to_string());
+        prod_dummy.turnstile_secret_key = Some("1x0000000000000000000000000000000AA".to_string());
+        assert!(matches!(
+            AppConfig::from_cli_args(prod_dummy).unwrap_err(),
+            ConfigError::InvalidTurnstileConfig(_)
+        ));
+
+        // Dev mode allows Cloudflare official dummy testing keys for local workflows
+        let mut dev_dummy = CliArgs {
+            dev: true,
+            ..CliArgs::default()
+        };
+        dev_dummy.turnstile_site_key = Some("1x00000000000000000000AA".to_string());
+        dev_dummy.turnstile_secret_key = Some("1x0000000000000000000000000000000AA".to_string());
+        assert!(AppConfig::from_cli_args(dev_dummy).is_ok());
     }
 }

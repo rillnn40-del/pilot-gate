@@ -137,6 +137,22 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "CODE_INVALID", message)
     }
 
+    pub fn captcha_required(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "CAPTCHA_REQUIRED", message)
+    }
+
+    pub fn captcha_failed(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "CAPTCHA_FAILED", message)
+    }
+
+    pub fn captcha_unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "CAPTCHA_UNAVAILABLE",
+            message,
+        )
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
     }

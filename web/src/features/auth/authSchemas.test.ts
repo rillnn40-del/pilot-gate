@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { ApiClientError } from "@/shared/api";
+
 import {
+  extractAuthErrorPresentation,
   loginFormResolver,
   normalizeInviteCode,
   registerFormResolver,
@@ -108,5 +111,36 @@ describe("authSchemas.ts — 登录与邀请码开户纯函数校验、Resolver 
     );
     expect(resolvedOk.errors).toEqual({});
     expect(resolvedOk.values).toMatchObject({ inviteCode: "PILOT-INV-2026A" });
+  });
+
+  it("精确映射人机验证错误码与限流重试文案且不丢字段提示", () => {
+    const reqErr = extractAuthErrorPresentation(
+      new ApiClientError({
+        status: 400,
+        code: "CAPTCHA_REQUIRED",
+        message: "请先完成人机验证后再提交",
+        fields: { turnstileToken: "请先完成人机验证" },
+      }),
+    );
+    expect(reqErr.bannerMessage).toBe("请先完成人机验证后再提交");
+    expect(reqErr.fields.turnstileToken).toBe("请先完成人机验证");
+
+    const failErr = extractAuthErrorPresentation(
+      new ApiClientError({
+        status: 400,
+        code: "CAPTCHA_FAILED",
+        message: "",
+      }),
+    );
+    expect(failErr.bannerMessage).toContain("安全验证未通过");
+
+    const unavailErr = extractAuthErrorPresentation(
+      new ApiClientError({
+        status: 503,
+        code: "CAPTCHA_UNAVAILABLE",
+        message: "",
+      }),
+    );
+    expect(unavailErr.bannerMessage).toContain("暂时不可用");
   });
 });

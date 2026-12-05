@@ -6,7 +6,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { IconAction } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { formatNanoUsd } from "@/shared/format";
+import { formatBrandWordmark, formatNanoUsd, resolveSiteName } from "@/shared/format";
 import type { BootstrapSummaryDto, SessionDto } from "@/shared/types";
 
 import { getVisibleNavItems, normalizeRouteSubpath, type PrimaryNavItem } from "./navItems";
@@ -134,7 +134,7 @@ export function SidebarNav({
         <LogoTile size={34} />
         <div className="flex min-w-0 flex-col">
           <span className="truncate font-pixel text-pixel-lg tracking-[1px] text-foreground">
-            PILOT GATE
+            {formatBrandWordmark(resolveSiteName())}
           </span>
           <span className="truncate text-xs text-muted-foreground">
             多协议 LLM 网关

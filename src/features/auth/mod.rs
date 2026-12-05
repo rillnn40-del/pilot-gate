@@ -5,11 +5,13 @@ mod domain;
 mod http;
 mod limiter;
 mod repo;
+mod turnstile;
 
 pub use domain::{UserRole, UserStatus};
 pub use http::{AdminUser, AuthRejection, AuthUser, router, verify_csrf_headers};
 pub use limiter::{AuthRateLimiter, REDEEM_USER_RPM, extract_client_ip_key};
 pub use repo::BootstrapError;
+pub(crate) use turnstile::DEFAULT_TURNSTILE_VERIFY_URL;
 
 use sqlx::{SqliteConnection, SqlitePool};
 

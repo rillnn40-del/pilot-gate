@@ -19,6 +19,7 @@ import {
   formatNanoUsd,
   formatRelativeAge,
   formatTimestamp,
+  resolveSiteName,
 } from "@/shared/format";
 import { useCoarseNowMs } from "@/shared/polling";
 import type { UsageLogDto } from "@/shared/types";
@@ -106,7 +107,7 @@ export function LogDetailSheet({ open, logSnapshot, onOpenChange }: LogDetailShe
                   网关零存储用户 Prompt 与补全正文
                 </span>
                 <span className="text-muted-foreground">
-                  Pilot Gate 严格执行隐私最小化原则，仅留存脱敏路由指标与实时扣费流水。
+                  {resolveSiteName()} 严格执行隐私最小化原则，仅留存脱敏路由指标与实时扣费流水。
                 </span>
               </div>
             </div>

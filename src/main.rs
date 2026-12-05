@@ -8,7 +8,7 @@ use pilot_gate::features::auth::ensure_bootstrap_accounts;
 use pilot_gate::features::channels::ensure_dev_channels_and_pricings;
 use pilot_gate::shared::config::AppConfig;
 use pilot_gate::shared::db::DbPools;
-use pilot_gate::shared::embedded_spa::EmbeddedSpa;
+use pilot_gate::shared::embedded_spa::{EmbeddedSpa, SpaRuntimeOptions};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -52,7 +52,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         ));
     }
-    let spa = EmbeddedSpa::new(&config.admin_path, config.dist_dir.clone())?;
+    let spa = EmbeddedSpa::with_options(
+        &config.admin_path,
+        config.dist_dir.clone(),
+        SpaRuntimeOptions {
+            site_name: config.site_name.clone(),
+            turnstile_site_key: config.turnstile_site_key.clone(),
+        },
+    )?;
 
     let db = DbPools::connect(&config.database_url).await?;
     db.run_migrations().await?;

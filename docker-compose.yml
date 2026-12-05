@@ -15,6 +15,9 @@ services:
       PILOT_BIND_ADDR: "0.0.0.0:8080"
       PILOT_DATABASE_URL: "sqlite:///data/pilot-gate.db?mode=rwc"
       PILOT_ADMIN_PATH: "${PILOT_ADMIN_PATH:-/console}"
+      PILOT_SITE_NAME: "${PILOT_SITE_NAME:-Pilot Gate}"
+      PILOT_TURNSTILE_SITE_KEY: "${PILOT_TURNSTILE_SITE_KEY:-}"
+      PILOT_TURNSTILE_SECRET_KEY: "${PILOT_TURNSTILE_SECRET_KEY:-}"
       PILOT_COOKIE_SECURE: "${PILOT_COOKIE_SECURE:-true}"
       PILOT_ALLOW_PRIVATE_UPSTREAM: "${PILOT_ALLOW_PRIVATE_UPSTREAM:-false}"
       # 可选受控出站代理（如 http://proxy:7890 或 socks5h://proxy:1080；国内渠道可在控制台关闭代理开关直连）

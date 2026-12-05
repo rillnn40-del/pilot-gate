@@ -17,7 +17,12 @@ import {
   setSessionCsrfToken,
   switchMockScenario,
 } from "@/shared/api";
-import { recordServerNowMs, resolveAdminBasePath } from "@/shared/format";
+import {
+  formatBrandWordmark,
+  recordServerNowMs,
+  resolveAdminBasePath,
+  resolveSiteName,
+} from "@/shared/format";
 import { usePollInterval } from "@/shared/polling";
 import { bootstrapQueryOptions, queryKeys } from "@/shared/queryKeys";
 import type { BootstrapResponse } from "@/shared/types";
@@ -65,7 +70,9 @@ function AppOfflineScreen({
     <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-12 text-foreground">
       <div className="mb-6 flex items-center gap-2.5">
         <LogoTile size={32} />
-        <span className="font-pixel text-pixel-lg tracking-[1px]">PILOT GATE</span>
+        <span className="font-pixel text-pixel-lg tracking-[1px]">
+          {formatBrandWordmark(resolveSiteName())}
+        </span>
       </div>
 
       <main id="main" className="w-full max-w-md">

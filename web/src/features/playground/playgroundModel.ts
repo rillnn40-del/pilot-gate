@@ -8,7 +8,12 @@
  * 零 DOM / 零 React 依赖，所有输入通过参数注入，便于确定性红绿单测。
  */
 
-import { formatInteger, formatLatencyMs, formatNanoUsd } from "../../shared/format";
+import {
+  formatInteger,
+  formatLatencyMs,
+  formatNanoUsd,
+  resolveSiteName,
+} from "../../shared/format";
 import type {
   ApiErrorCode,
   AvailableModelDto,
@@ -132,6 +137,10 @@ export const DEFAULT_TEMPERATURE = 0.7;
 export const DEFAULT_SYSTEM_PROMPT = "你是一名严谨简洁的软件架构师，回答直接给出结论与关键依据。";
 export const DEFAULT_USER_PROMPT = "请用三句话介绍 Pilot Gate 多协议网关的核心特性与使用方式。";
 
+export function getDefaultUserPrompt(siteName = resolveSiteName()): string {
+  return `请用三句话介绍 ${siteName} 多协议网关的核心特性与使用方式。`;
+}
+
 export function createDefaultPlaygroundDraft(defaultModel = "gpt-6.2-sol"): PlaygroundDraft {
   return {
     model: defaultModel,
@@ -142,7 +151,7 @@ export function createDefaultPlaygroundDraft(defaultModel = "gpt-6.2-sol"): Play
     temperature: DEFAULT_TEMPERATURE,
     stream: true,
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
-    userPrompt: DEFAULT_USER_PROMPT,
+    userPrompt: getDefaultUserPrompt(),
   };
 }
 

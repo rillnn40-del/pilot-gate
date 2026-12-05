@@ -279,3 +279,65 @@ export function resolveAdminBasePath(metaContent?: string | null, envBaseUrl?: s
 
   return "/console";
 }
+
+export const DEFAULT_SITE_NAME = "Pilot Gate";
+
+export function resolveSiteName(metaContent?: string | null, envSiteName?: string): string {
+  const rawMeta =
+    metaContent !== undefined
+      ? metaContent
+      : typeof document !== "undefined"
+        ? document.querySelector<HTMLMetaElement>('meta[name="app-site-name"]')?.content ?? null
+        : null;
+
+  const clean = (val: string | null | undefined): string => {
+    const trimmed = val?.trim() ?? "";
+    if (!trimmed || trimmed === "__SITE_NAME__") return "";
+    return trimmed;
+  };
+
+  const fromMeta = clean(rawMeta);
+  if (fromMeta) return fromMeta;
+
+  const metaEnv =
+    typeof import.meta !== "undefined"
+      ? (import.meta as { env?: { VITE_SITE_NAME?: string } }).env
+      : undefined;
+  const fromEnv = clean(envSiteName ?? metaEnv?.VITE_SITE_NAME);
+  if (fromEnv) return fromEnv;
+
+  return DEFAULT_SITE_NAME;
+}
+
+export function formatBrandWordmark(siteName: string): string {
+  return siteName === DEFAULT_SITE_NAME ? "PILOT GATE" : siteName;
+}
+
+export function resolveTurnstileSiteKey(
+  metaContent?: string | null,
+  envSiteKey?: string,
+): string | null {
+  const rawMeta =
+    metaContent !== undefined
+      ? metaContent
+      : typeof document !== "undefined"
+        ? document.querySelector<HTMLMetaElement>('meta[name="app-turnstile-site-key"]')?.content ??
+          null
+        : null;
+
+  const clean = (val: string | null | undefined): string => {
+    const trimmed = val?.trim() ?? "";
+    if (!trimmed || trimmed === "__TURNSTILE_SITE_KEY__") return "";
+    return trimmed;
+  };
+
+  const fromMeta = clean(rawMeta);
+  if (fromMeta) return fromMeta;
+
+  const metaEnv =
+    typeof import.meta !== "undefined"
+      ? (import.meta as { env?: { VITE_TURNSTILE_SITE_KEY?: string } }).env
+      : undefined;
+  const fromEnv = clean(envSiteKey ?? metaEnv?.VITE_TURNSTILE_SITE_KEY);
+  return fromEnv || null;
+}

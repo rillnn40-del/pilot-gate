@@ -220,4 +220,147 @@ test.describe("Slice 1 Auth & AppShell — 登录/邀请码开户、常驻壳层
     await expect(page).toHaveURL(/\/console\/playground$/);
     await expect(dialog).toBeHidden();
   });
+
+  test("Turnstile 启用时渲染、切 Tab 与切主题绝不触发 React removeChild 冲突", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.addInitScript(() => {
+      let seq = 0;
+      (
+        window as unknown as {
+          turnstile?: {
+            render: (
+              el: HTMLElement,
+              opts: { action: string; theme: string; callback: (tok: string) => void },
+            ) => string;
+            reset: (id: string) => void;
+            remove: (id: string) => void;
+          };
+        }
+      ).turnstile = {
+        render(el, opts) {
+          seq += 1;
+          const id = `mock-widget-${seq}`;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.testid = "mock-turnstile-verify";
+          btn.textContent = `verify:${opts.action}:${opts.theme}`;
+          btn.addEventListener("click", () => opts.callback(`tok_${opts.action}_${seq}`));
+          el.appendChild(btn);
+          return id;
+        },
+        reset() {},
+        remove() {},
+      };
+    });
+
+    await page.route("**/console/", async (route) => {
+      const response = await route.fetch();
+      const html = (await response.text()).replace(
+        'content="__TURNSTILE_SITE_KEY__"',
+        'content="0x4AAAAAAA_E2ETestKey"',
+      );
+      await route.fulfill({ response, body: html });
+    });
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/console/");
+    await page.getByRole("button", { name: "退出登录" }).click();
+
+    await expect(page.getByRole("heading", { name: "登录控制台" })).toBeVisible();
+    await expect(page.getByTestId("mock-turnstile-verify")).toBeVisible();
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeDisabled();
+
+    // 完成验证后按钮恢复可点击
+    await page.getByTestId("mock-turnstile-verify").click();
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeEnabled();
+
+    // 验证通过后切换主题：Widget 重建为新主题，旧 Token 必须立即清空且按钮恢复禁用（防状态撕裂）
+    await page.getByRole("radio", { name: "暖黑深色主题" }).click();
+    await expect(page.getByTestId("mock-turnstile-verify")).toContainText("verify:login:dark");
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeDisabled();
+
+    // 禁用提交按钮不得使用浏览器原生 title 属性（遵循 L2 Radix Tooltip 契约）
+    const submitWrapperTitle = await page
+      .getByRole("button", { name: "登录进入工作台" })
+      .locator("..")
+      .getAttribute("title");
+    expect(submitWrapperTitle).toBeNull();
+
+    // 切换注册 Tab 与主题，验证反复挂载/卸载零 removeChild 报错
+    await page.getByRole("radio", { name: "凭邀请码开户" }).click();
+    await expect(page.getByTestId("mock-turnstile-verify")).toContainText("verify:register:dark");
+    await page.getByRole("radio", { name: "暖纸浅色主题" }).click();
+    await expect(page.getByTestId("mock-turnstile-verify")).toContainText("verify:register:light");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Turnstile 动态脚本首次初始化失败后，点击「重试」可移除坏节点并成功重新加载完成验证", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    let scriptAttempts = 0;
+    await page.route("https://challenges.cloudflare.com/turnstile/v0/api.js*", async (route) => {
+      scriptAttempts += 1;
+      if (scriptAttempts === 1) {
+        // 模拟脚本 200 返回触发 onload 但未挂载 window.turnstile 的异常态
+        await route.fulfill({
+          status: 200,
+          contentType: "application/javascript",
+          body: "/* empty payload without window.turnstile */",
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: `
+          window.turnstile = {
+            render(el, opts) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.dataset.testid = "dynamic-turnstile-verify";
+              btn.textContent = "dynamic:" + opts.action + ":" + opts.theme;
+              btn.addEventListener("click", () => opts.callback("tok_dynamic_" + opts.action));
+              el.appendChild(btn);
+              return "dynamic-widget-1";
+            },
+            reset() {},
+            remove() {},
+          };
+        `,
+      });
+    });
+
+    await page.route("**/console/", async (route) => {
+      const response = await route.fetch();
+      const html = (await response.text()).replace(
+        'content="__TURNSTILE_SITE_KEY__"',
+        'content="0x4AAAAAAA_DynamicKey"',
+      );
+      await route.fulfill({ response, body: html });
+    });
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/console/");
+    await page.getByRole("button", { name: "退出登录" }).click();
+
+    // 首次加载异常后应展示错误提示与「重试」按钮
+    await expect(page.getByText("安全验证组件加载失败，请检查网络后重试。")).toBeVisible();
+    await page.getByRole("button", { name: "重试" }).click();
+
+    // 点击「重试」后必须真正发出第 2 次脚本请求（绝不卡死在旧 script 节点），并渲染可点击验证按钮
+    await expect(page.getByTestId("dynamic-turnstile-verify")).toBeVisible();
+    expect(scriptAttempts).toBe(2);
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeDisabled();
+
+    await page.getByTestId("dynamic-turnstile-verify").click();
+    await expect(page.getByRole("button", { name: "登录进入工作台" })).toBeEnabled();
+    expect(pageErrors).toEqual([]);
+  });
 });

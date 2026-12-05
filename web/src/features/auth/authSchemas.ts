@@ -189,6 +189,24 @@ export function extractAuthErrorPresentation(error: unknown): AuthErrorPresentat
         fields: error.fields ?? {},
       };
     }
+    if (error.code === "CAPTCHA_REQUIRED") {
+      return {
+        bannerMessage: error.message || "请先完成安全验证后再提交。",
+        fields: error.fields ?? {},
+      };
+    }
+    if (error.code === "CAPTCHA_FAILED") {
+      return {
+        bannerMessage: error.message || "安全验证未通过或已过期，请重新完成验证。",
+        fields: error.fields ?? {},
+      };
+    }
+    if (error.code === "CAPTCHA_UNAVAILABLE") {
+      return {
+        bannerMessage: error.message || "安全验证服务暂时不可用，请稍后重试。",
+        fields: error.fields ?? {},
+      };
+    }
     return {
       bannerMessage: error.message,
       fields: error.fields ?? {},

@@ -1,5 +1,6 @@
 import { LogoTile } from "@/components/motifs/Logo";
 import { PixelSunset } from "@/components/motifs/PixelSunset";
+import { formatBrandWordmark, resolveSiteName } from "@/shared/format";
 
 /**
  * 分屏登录页左侧主视觉区（严格遵循 sunset-paper-ui 04_layout_favicon_and_qa.md 规范）：
@@ -7,9 +8,12 @@ import { PixelSunset } from "@/components/motifs/PixelSunset";
  * - 承载全屏唯一一个大号像素落日（radius=16, cell=11, gap=3）。
  */
 export function AuthHeroPanel() {
+  const siteName = resolveSiteName();
+  const brandWordmark = formatBrandWordmark(siteName);
+
   return (
     <aside
-      aria-label="Pilot Gate 产品定位说明"
+      aria-label={`${siteName} 产品定位说明`}
       className="hidden flex-col justify-between bg-[#0f0d0b] p-12 text-[#f5f1ea] lg:flex"
     >
       <div className="flex items-center justify-between gap-4">
@@ -20,7 +24,7 @@ export function AuthHeroPanel() {
           />
           <div className="flex flex-col">
             <span className="font-pixel text-pixel-lg tracking-[1px] text-[#f5f1ea]">
-              PILOT GATE
+              {brandWordmark}
             </span>
             <span className="font-pixel text-pixel tracking-[1px] text-[#a39b90]">
               MULTI-PROTOCOL LLM GATEWAY
