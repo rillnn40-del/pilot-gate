@@ -11,6 +11,7 @@ pub(super) const TURNSTILE_ACTION_LOGIN: &str = "login";
 pub(super) const TURNSTILE_ACTION_REGISTER: &str = "register";
 
 const MAX_TURNSTILE_TOKEN_BYTES: usize = 2_048;
+const MAX_SITEVERIFY_RESPONSE_BYTES: usize = 16 * 1024;
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Serialize)]
@@ -27,8 +28,39 @@ struct SiteVerifyResponse {
     success: bool,
     #[serde(default)]
     action: Option<String>,
+    #[serde(default)]
+    hostname: Option<String>,
     #[serde(default, rename = "error-codes")]
     error_codes: Vec<String>,
+}
+
+fn normalize_hostname_value(raw: &str) -> Option<String> {
+    let normalized = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn normalize_host_header(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
+        })
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("https://{trimmed}")).ok()?;
+    parsed.host_str().and_then(normalize_hostname_value)
 }
 
 fn validate_raw_token(raw_token: Option<&str>) -> Result<&str, ApiError> {
@@ -46,10 +78,22 @@ fn validate_raw_token(raw_token: Option<&str>) -> Result<&str, ApiError> {
     Ok(trimmed)
 }
 
+struct VerifyParams<'a> {
+    verify_url: &'a str,
+    secret: &'a str,
+    token: &'a str,
+    remote_ip: Option<&'a str>,
+    expected_action: &'a str,
+    expected_hostname: Option<&'a str>,
+    strict_metadata: bool,
+    timeout: Duration,
+}
+
 pub(super) async fn verify_turnstile_if_enabled(
     state: &AppState,
     raw_token: Option<&str>,
     remote_ip: &str,
+    request_host: Option<&str>,
     expected_action: &str,
 ) -> Result<(), ApiError> {
     let Some(secret) = state.config.turnstile_secret_key.as_deref() else {
@@ -58,93 +102,114 @@ pub(super) async fn verify_turnstile_if_enabled(
 
     let token = validate_raw_token(raw_token)?;
     let sanitized_ip = Some(remote_ip.trim()).filter(|ip| !ip.is_empty() && *ip != "loopback-test");
+    let expected_hostname = request_host.and_then(normalize_host_header);
 
     verify_with_client(
         state.outbound_http_client(true),
-        &state.turnstile_verify_url,
-        secret,
-        token,
-        sanitized_ip,
-        expected_action,
-        VERIFY_TIMEOUT,
+        &VerifyParams {
+            verify_url: &state.turnstile_verify_url,
+            secret,
+            token,
+            remote_ip: sanitized_ip,
+            expected_action,
+            expected_hostname: expected_hostname.as_deref(),
+            strict_metadata: !state.config.dev,
+            timeout: VERIFY_TIMEOUT,
+        },
     )
     .await
 }
 
 async fn verify_with_client(
     client: &reqwest::Client,
-    verify_url: &str,
-    secret: &str,
-    token: &str,
-    remote_ip: Option<&str>,
-    expected_action: &str,
-    timeout: Duration,
+    params: &VerifyParams<'_>,
 ) -> Result<(), ApiError> {
+    let VerifyParams {
+        verify_url,
+        secret,
+        token,
+        remote_ip,
+        expected_action,
+        expected_hostname,
+        strict_metadata,
+        timeout,
+    } = *params;
+
     let req_body = SiteVerifyRequest {
         secret,
         response: token,
         remoteip: remote_ip,
     };
 
-    let fut = client
-        .post(verify_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .json(&req_body)
-        .send();
+    let fetch_and_read = async {
+        let mut resp = client
+            .post(verify_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|err| {
+                let safe_err = err.without_url();
+                tracing::warn!(
+                    error = %safe_err,
+                    action = expected_action,
+                    "turnstile siteverify request failed (fail-closed)"
+                );
+                ApiError::captcha_unavailable("人机验证服务暂时不可用，请稍后重试")
+            })?;
 
-    let resp = match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(err)) => {
-            let safe_err = err.without_url();
+        let status = resp.status();
+        if !status.is_success() {
             tracing::warn!(
-                error = %safe_err,
+                status = status.as_u16(),
                 action = expected_action,
-                "turnstile siteverify request failed (fail-closed)"
+                "turnstile siteverify returned non-2xx status (fail-closed)"
             );
             return Err(ApiError::captcha_unavailable(
                 "人机验证服务暂时不可用，请稍后重试",
             ));
         }
-        Err(_) => {
+
+        let mut body_bytes = Vec::with_capacity(512);
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            let safe_err = err.without_url();
             tracing::warn!(
-                timeout_ms = timeout.as_millis(),
+                error = %safe_err,
                 action = expected_action,
-                "turnstile siteverify timed out (fail-closed)"
+                "failed reading turnstile siteverify response stream (fail-closed)"
             );
-            return Err(ApiError::captcha_unavailable(
-                "人机验证响应超时，请稍后重试",
-            ));
+            ApiError::captcha_unavailable("人机验证响应异常，请稍后重试")
+        })? {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_SITEVERIFY_RESPONSE_BYTES {
+                tracing::warn!(
+                    limit_bytes = MAX_SITEVERIFY_RESPONSE_BYTES,
+                    action = expected_action,
+                    "turnstile siteverify response exceeded size cap (fail-closed)"
+                );
+                return Err(ApiError::captcha_unavailable(
+                    "人机验证响应异常，请稍后重试",
+                ));
+            }
+            body_bytes.extend_from_slice(&chunk);
         }
-    };
 
-    let status = resp.status();
-    if !status.is_success() {
-        tracing::warn!(
-            status = status.as_u16(),
-            action = expected_action,
-            "turnstile siteverify returned non-2xx status (fail-closed)"
-        );
-        return Err(ApiError::captcha_unavailable(
-            "人机验证服务暂时不可用，请稍后重试",
-        ));
-    }
-
-    let parsed: SiteVerifyResponse = match tokio::time::timeout(timeout, resp.json()).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(err)) => {
+        serde_json::from_slice::<SiteVerifyResponse>(&body_bytes).map_err(|err| {
             tracing::warn!(
                 error = %err,
                 action = expected_action,
                 "failed to decode turnstile siteverify payload (fail-closed)"
             );
-            return Err(ApiError::captcha_unavailable(
-                "人机验证响应异常，请稍后重试",
-            ));
-        }
+            ApiError::captcha_unavailable("人机验证响应异常，请稍后重试")
+        })
+    };
+
+    let parsed = match tokio::time::timeout(timeout, fetch_and_read).await {
+        Ok(res) => res?,
         Err(_) => {
             tracing::warn!(
+                timeout_ms = timeout.as_millis(),
                 action = expected_action,
-                "timed out reading turnstile siteverify response body (fail-closed)"
+                "turnstile siteverify timed out (fail-closed)"
             );
             return Err(ApiError::captcha_unavailable(
                 "人机验证响应超时，请稍后重试",
@@ -164,17 +229,53 @@ async fn verify_with_client(
         );
     }
 
-    if let Some(ref actual_action) = parsed.action
-        && !actual_action.is_empty()
-        && actual_action != expected_action
-    {
+    let actual_action = parsed
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let action_valid = if strict_metadata {
+        actual_action == Some(expected_action)
+    } else {
+        actual_action.is_none_or(|a| a == expected_action)
+    };
+    if !action_valid {
         tracing::warn!(
             expected_action,
-            actual_action = actual_action.as_str(),
+            actual_action = actual_action.unwrap_or("<missing>"),
+            strict_metadata,
             "turnstile action mismatch rejected"
         );
         return Err(ApiError::captcha_failed("人机验证场景不匹配，请重新验证")
             .with_field("turnstileToken", "验证场景不匹配，请重新完成验证"));
+    }
+
+    let actual_host = parsed
+        .hostname
+        .as_deref()
+        .and_then(normalize_hostname_value);
+    let host_valid = if strict_metadata {
+        match (expected_hostname, actual_host.as_deref()) {
+            (Some(exp), Some(act)) => act == exp,
+            _ => false,
+        }
+    } else {
+        match (expected_hostname, actual_host.as_deref()) {
+            (Some(exp), Some(act)) => act == exp || act == "example.com",
+            _ => true,
+        }
+    };
+    if !host_valid {
+        tracing::warn!(
+            expected_hostname = expected_hostname.unwrap_or("<missing>"),
+            actual_hostname = actual_host.as_deref().unwrap_or("<missing>"),
+            strict_metadata,
+            "turnstile hostname mismatch rejected"
+        );
+        return Err(
+            ApiError::captcha_failed("人机验证来源域名不匹配，请重新验证")
+                .with_field("turnstileToken", "验证来源域名不匹配，请重新完成验证"),
+        );
     }
 
     Ok(())
@@ -249,12 +350,16 @@ mod tests {
         .await;
         verify_with_client(
             &client,
-            &url_ok,
-            "sec_test_1",
-            "tok_ok",
-            Some("203.0.113.42"),
-            TURNSTILE_ACTION_LOGIN,
-            Duration::from_secs(2),
+            &VerifyParams {
+                verify_url: &url_ok,
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: Some("203.0.113.42"),
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
         )
         .await
         .unwrap();
@@ -262,12 +367,16 @@ mod tests {
         // 2. Action mismatch (login token replayed on register) -> CAPTCHA_FAILED
         let err_action = verify_with_client(
             &client,
-            &url_ok,
-            "sec_test_1",
-            "tok_ok",
-            Some("203.0.113.42"),
-            TURNSTILE_ACTION_REGISTER,
-            Duration::from_secs(2),
+            &VerifyParams {
+                verify_url: &url_ok,
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: Some("203.0.113.42"),
+                expected_action: TURNSTILE_ACTION_REGISTER,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
         )
         .await
         .unwrap_err();
@@ -284,12 +393,16 @@ mod tests {
         .await;
         let err_fail = verify_with_client(
             &client,
-            &url_fail,
-            "sec_test_1",
-            "tok_bad",
-            None,
-            TURNSTILE_ACTION_LOGIN,
-            Duration::from_secs(2),
+            &VerifyParams {
+                verify_url: &url_fail,
+                secret: "sec_test_1",
+                token: "tok_bad",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
         )
         .await
         .unwrap_err();
@@ -306,12 +419,16 @@ mod tests {
         .await;
         let err_500 = verify_with_client(
             &client,
-            &url_500,
-            "sec_test_1",
-            "tok_ok",
-            None,
-            TURNSTILE_ACTION_LOGIN,
-            Duration::from_secs(2),
+            &VerifyParams {
+                verify_url: &url_500,
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
         )
         .await
         .unwrap_err();
@@ -326,16 +443,139 @@ mod tests {
         .await;
         let err_timeout = verify_with_client(
             &client,
-            &url_slow,
-            "sec_test_1",
-            "tok_ok",
-            None,
-            TURNSTILE_ACTION_LOGIN,
-            Duration::from_millis(40),
+            &VerifyParams {
+                verify_url: &url_slow,
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_millis(40),
+            },
         )
         .await
         .unwrap_err();
         assert_eq!(err_timeout.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(err_timeout.code, "CAPTCHA_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn verify_with_client_enforces_single_total_timeout_and_bounded_body() {
+        let client = crate::shared::ssrf::build_ssrf_safe_http_client(true).unwrap();
+
+        // 1. Split latency (35ms headers + 45ms body = 80ms) must exceed a 55ms total timeout
+        let app_split = Router::new().route(
+            "/siteverify",
+            post(|| async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                let stream = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                        br#"{"success":true,"action":"login"}"#,
+                    ))
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }),
+        );
+        let listener_split = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_split = listener_split.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_split, app_split).await;
+        });
+        let err_split = verify_with_client(
+            &client,
+            &VerifyParams {
+                verify_url: &format!("http://{addr_split}/siteverify"),
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_millis(55),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_split.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err_split.code, "CAPTCHA_UNAVAILABLE");
+
+        // 2. Oversized (> 16 KiB) JSON response must fail-closed with 503 CAPTCHA_UNAVAILABLE
+        let big_padding = "x".repeat(24 * 1024);
+        let url_huge = spawn_mock_siteverify(move |_| {
+            let pad = big_padding.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "success": true, "action": "login", "padding": pad })),
+                )
+            }
+        })
+        .await;
+        let err_huge = verify_with_client(
+            &client,
+            &VerifyParams {
+                verify_url: &url_huge,
+                secret: "sec_test_1",
+                token: "tok_ok",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: None,
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_huge.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err_huge.code, "CAPTCHA_UNAVAILABLE");
+
+        // 3. Dev mode tolerates Cloudflare dummy response (no action, hostname "example.com"),
+        //    whereas strict production mode rejects both missing action and mismatched hostname
+        let url_dummy = spawn_mock_siteverify(|_| async move {
+            (
+                StatusCode::OK,
+                Json(json!({ "success": true, "hostname": "example.com" })),
+            )
+        })
+        .await;
+        verify_with_client(
+            &client,
+            &VerifyParams {
+                verify_url: &url_dummy,
+                secret: "1x0000000000000000000000000000000AA",
+                token: "XXXX.DUMMY.TOKEN.XXXX",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: Some("localhost"),
+                strict_metadata: false,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+
+        let err_prod_dummy = verify_with_client(
+            &client,
+            &VerifyParams {
+                verify_url: &url_dummy,
+                secret: "sec_prod_1",
+                token: "tok_no_action",
+                remote_ip: None,
+                expected_action: TURNSTILE_ACTION_LOGIN,
+                expected_hostname: Some("llm.example.com"),
+                strict_metadata: true,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_prod_dummy.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_prod_dummy.code, "CAPTCHA_FAILED");
     }
 }

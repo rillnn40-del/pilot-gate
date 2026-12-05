@@ -430,4 +430,167 @@ test.describe("Slice 7 Real Embedded Binary — 真实 Rust pilot-gate 单包内
       }
     }
   });
+
+  test("真机 Chromium 启用 Turnstile 与自定义 PILOT_SITE_NAME：条件 CSP 零放宽 'self'、动态脚本继承 Nonce 与 Axe 零违规", async ({
+    browser,
+  }) => {
+    const turnstilePort = await allocateFreePort();
+    const turnstileDbFile = path.join(tempDir, "real_e2e_turnstile.db").replace(/\\/g, "/");
+    const customSiteName = "Yuara <Gate> & Co";
+    const dummySiteKey = "1x00000000000000000000AA";
+    const dummySecretKey = "1x0000000000000000000000000000000AA";
+
+    const turnstileProc = spawn(
+      getBinaryPath(),
+      [
+        "--dev",
+        "--bind-addr",
+        `127.0.0.1:${turnstilePort}`,
+        "--database-url",
+        `sqlite://${turnstileDbFile}?mode=rwc`,
+        "--admin-path",
+        "/console",
+        "--site-name",
+        customSiteName,
+        "--turnstile-site-key",
+        dummySiteKey,
+        "--turnstile-secret-key",
+        dummySecretKey,
+      ],
+      {
+        cwd: tempDir,
+        stdio: "ignore",
+      },
+    );
+
+    try {
+      await waitForHealthz(turnstilePort);
+
+      // 1. HTTP 协议层：校验转义后的自定义站点名、Site Key、无残留占位符与条件 CSP 头
+      const htmlRes = await sendRawHttpRequest(turnstilePort, "/console/");
+      expect(htmlRes.statusCode).toBe(200);
+      const csp = String(htmlRes.headers["content-security-policy"] ?? "");
+      const scriptDirective = csp
+        .split(";")
+        .map((d) => d.trim())
+        .find((d) => d.startsWith("script-src "));
+      expect(scriptDirective).toMatch(
+        /^script-src 'nonce-[A-Za-z0-9+/=]+' https:\/\/challenges\.cloudflare\.com$/,
+      );
+      expect(scriptDirective).not.toContain("'self'");
+      expect(csp).toContain("frame-src https://challenges.cloudflare.com");
+      expect(csp).toContain("connect-src 'self' https://challenges.cloudflare.com");
+
+      expect(htmlRes.body).toContain("<title>Yuara &lt;Gate&gt; &amp; Co</title>");
+      expect(htmlRes.body).toContain(
+        '<meta name="app-site-name" content="Yuara &lt;Gate&gt; &amp; Co" />',
+      );
+      expect(htmlRes.body).toContain(
+        `<meta name="app-turnstile-site-key" content="${dummySiteKey}" />`,
+      );
+      expect(htmlRes.body).not.toContain("__SITE_NAME__");
+      expect(htmlRes.body).not.toContain("__TURNSTILE_SITE_KEY__");
+      expect(htmlRes.body).not.toContain("__CSP_NONCE__");
+
+      // 2. 真机 Chromium：在真实后端严格 CSP 下动态加载 api.js（不预置 window.turnstile），核验 Nonce 继承与零 CSP 拦截
+      const ctx = await browser.newContext({
+        colorScheme: "light",
+        viewport: { width: 1440, height: 900 },
+        reducedMotion: "reduce",
+      });
+      try {
+        const page = await ctx.newPage();
+        const consoleErrors: string[] = [];
+        const pageErrors: string[] = [];
+        page.on("console", (msg) => {
+          if (msg.type() === "error") {
+            const text = msg.text();
+            if (text.includes("Refused to") || !text.includes("status of 401")) {
+              consoleErrors.push(text);
+            }
+          }
+        });
+        page.on("pageerror", (err) => pageErrors.push(err.message));
+
+        await page.route("https://challenges.cloudflare.com/turnstile/v0/api.js*", async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/javascript",
+            body: `
+              window.turnstile = {
+                render(el, opts) {
+                  const btn = document.createElement("button");
+                  btn.type = "button";
+                  btn.dataset.testid = "real-csp-turnstile-btn";
+                  btn.textContent = "verify:" + opts.sitekey + ":" + opts.action + ":" + opts.theme;
+                  btn.addEventListener("click", () => opts.callback("XXXX.DUMMY.TOKEN.XXXX"));
+                  el.appendChild(btn);
+                  return "real-csp-widget-1";
+                },
+                reset() {},
+                remove() {},
+              };
+            `,
+          });
+        });
+
+        await page.goto(`http://127.0.0.1:${turnstilePort}/console/`, {
+          waitUntil: "domcontentloaded",
+        });
+
+        await expect(page).toHaveTitle(customSiteName);
+        await expect(page.getByText(customSiteName).first()).toBeVisible();
+        await expect(page.getByTestId("real-csp-turnstile-btn")).toContainText(
+          `verify:${dummySiteKey}:login:light`,
+        );
+
+        // 验证动态插入的 Turnstile <script> 成功继承了文档级 CSP Nonce
+        const nonceCheck = await page.evaluate(() => {
+          const allScripts = Array.from(document.querySelectorAll<HTMLScriptElement>("script"));
+          const entry = allScripts.find((s) => s.type === "module");
+          const turnstile = allScripts.find((s) =>
+            s.src.startsWith("https://challenges.cloudflare.com/turnstile/v0/api.js"),
+          );
+          return {
+            entryNonce: entry?.nonce ?? "",
+            turnstileNonce: turnstile?.nonce ?? "",
+          };
+        });
+        expect(nonceCheck.entryNonce.length).toBeGreaterThanOrEqual(16);
+        expect(nonceCheck.turnstileNonce).toBe(nonceCheck.entryNonce);
+
+        // 禁用态无障碍与 L2 零原生 title + Axe WCAG 2A/2AA 零违规
+        const submitBtn = page.getByRole("button", { name: "登录进入工作台" });
+        await expect(submitBtn).toBeDisabled();
+        expect(await submitBtn.locator("..").getAttribute("title")).toBeNull();
+
+        const authAxe = await new AxeBuilder({ page })
+          .withTags(["wcag2a", "wcag2aa"])
+          .analyze();
+        expect(authAxe.violations).toEqual([]);
+
+        // 完成验证 -> 启用按钮 -> 切深色主题自动复位禁用
+        await page.getByTestId("real-csp-turnstile-btn").click();
+        await expect(submitBtn).toBeEnabled();
+        await page.getByRole("radio", { name: "暖黑深色主题" }).click();
+        await expect(page.getByTestId("real-csp-turnstile-btn")).toContainText(
+          `verify:${dummySiteKey}:login:dark`,
+        );
+        await expect(submitBtn).toBeDisabled();
+
+        expect(consoleErrors).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    } finally {
+      if (!turnstileProc.killed) {
+        turnstileProc.kill();
+        await new Promise((resolve) => {
+          turnstileProc.once("exit", resolve);
+          setTimeout(resolve, 2_000);
+        });
+      }
+    }
+  });
 });

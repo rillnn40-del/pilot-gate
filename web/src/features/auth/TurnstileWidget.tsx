@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import type { ResolvedTheme } from "@/shared/theme";
 
 const TURNSTILE_SCRIPT_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const TURNSTILE_SCRIPT_TIMEOUT_MS = 15_000;
 
 interface TurnstileRenderOptions {
   sitekey: string;
@@ -13,7 +14,7 @@ interface TurnstileRenderOptions {
   size: "normal" | "compact" | "flexible";
   callback: (token: string) => void;
   "expired-callback": () => void;
-  "error-callback": () => void;
+  "error-callback": () => boolean | void;
   "timeout-callback": () => void;
 }
 
@@ -44,7 +45,7 @@ function readDocumentCspNonce(): string | null {
   return null;
 }
 
-function loadTurnstileScript(): Promise<TurnstileApi> {
+function loadTurnstileScript(timeoutMs = TURNSTILE_SCRIPT_TIMEOUT_MS): Promise<TurnstileApi> {
   if (typeof window === "undefined") {
     return Promise.reject(new Error("Turnstile is unavailable outside browser environment"));
   }
@@ -59,47 +60,58 @@ function loadTurnstileScript(): Promise<TurnstileApi> {
     const existing = document.querySelector<HTMLScriptElement>(
       `script[src="${TURNSTILE_SCRIPT_SRC}"]`,
     );
+    const script = existing ?? document.createElement("script");
+    let settled = false;
+
+    const cleanup = (removeNode: boolean) => {
+      window.clearTimeout(timerId);
+      script.removeEventListener("load", handleLoad);
+      script.removeEventListener("error", handleError);
+      if (removeNode) {
+        turnstileScriptPromise = null;
+        script.remove();
+      }
+    };
+
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup(true);
+      reject(new Error(message));
+    };
 
     const handleLoad = () => {
+      if (settled) return;
       if (window.turnstile) {
+        settled = true;
+        cleanup(false);
         resolve(window.turnstile);
       } else {
-        turnstileScriptPromise = null;
-        reject(new Error("人机验证组件初始化未完成"));
+        fail("人机验证组件初始化未完成");
       }
     };
 
     const handleError = () => {
-      turnstileScriptPromise = null;
-      existing?.remove();
-      reject(new Error("人机验证脚本加载失败"));
+      fail("人机验证脚本加载失败");
     };
 
-    if (existing) {
-      existing.addEventListener("load", handleLoad, { once: true });
-      existing.addEventListener("error", handleError, { once: true });
-      return;
-    }
+    const timerId = window.setTimeout(() => {
+      fail("人机验证脚本加载超时");
+    }, timeoutMs);
 
-    const script = document.createElement("script");
-    script.src = TURNSTILE_SCRIPT_SRC;
-    script.async = true;
-    script.defer = true;
-    const nonce = readDocumentCspNonce();
-    if (nonce) {
-      script.nonce = nonce;
-    }
     script.addEventListener("load", handleLoad, { once: true });
-    script.addEventListener(
-      "error",
-      () => {
-        turnstileScriptPromise = null;
-        script.remove();
-        reject(new Error("人机验证脚本加载失败"));
-      },
-      { once: true },
-    );
-    document.head.appendChild(script);
+    script.addEventListener("error", handleError, { once: true });
+
+    if (!existing) {
+      script.src = TURNSTILE_SCRIPT_SRC;
+      script.async = true;
+      script.defer = true;
+      const nonce = readDocumentCspNonce();
+      if (nonce) {
+        script.nonce = nonce;
+      }
+      document.head.appendChild(script);
+    }
   });
 
   return turnstileScriptPromise;
@@ -148,6 +160,11 @@ function TurnstileWidgetBody({
       callbacksRef.current.onStateChange?.(next);
     };
 
+    // Synchronize parent state immediately on every widget mount/re-mount (e.g. theme/action/reset)
+    // so stale verified tokens never outlive a recreated Turnstile instance.
+    callbacksRef.current.onTokenChange(null);
+    callbacksRef.current.onStateChange?.("loading");
+
     loadTurnstileScript()
       .then((api) => {
         if (cancelled) return;
@@ -175,9 +192,10 @@ function TurnstileWidgetBody({
             reportState("expired");
           },
           "error-callback": () => {
-            if (cancelled) return;
+            if (cancelled) return true;
             callbacksRef.current.onTokenChange(null);
             reportState("error");
+            return true;
           },
         });
         reportState("ready");

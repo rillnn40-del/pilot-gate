@@ -65,11 +65,46 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+fn replace_tokens_once(input: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let mut earliest: Option<(usize, usize, &str)> = None;
+        for &(needle, replacement) in replacements {
+            if let Some(rel_pos) = rest.find(needle) {
+                let replace_it = match earliest {
+                    None => true,
+                    Some((best_pos, best_len, _)) => {
+                        rel_pos < best_pos || (rel_pos == best_pos && needle.len() > best_len)
+                    }
+                };
+                if replace_it {
+                    earliest = Some((rel_pos, needle.len(), replacement));
+                }
+            }
+        }
+
+        if let Some((rel_pos, needle_len, replacement)) = earliest {
+            out.push_str(&rest[..rel_pos]);
+            out.push_str(replacement);
+            cursor += rel_pos + needle_len;
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct EmbeddedSpa {
     admin_path: String,
     dist_dir: Option<PathBuf>,
     rewritten_index_template: String,
+    nonce_template_segments: Vec<String>,
     turnstile_enabled: bool,
 }
 
@@ -123,28 +158,34 @@ impl EmbeddedSpa {
             .map(escape_html);
         let turnstile_enabled = escaped_turnstile_key.is_some();
 
-        let rewritten_index_template = index_str
-            .replace("\"./assets/", &format!("\"{normalized_admin}/assets/"))
-            .replace("'./assets/", &format!("'{normalized_admin}/assets/"))
-            .replace(
-                "\"./favicon.svg\"",
-                &format!("\"{normalized_admin}/favicon.svg\""),
-            )
-            .replace(
-                "'./favicon.svg'",
-                &format!("'{normalized_admin}/favicon.svg'"),
-            )
-            .replace("__ADMIN_PATH__", &normalized_admin)
-            .replace("__SITE_NAME__", &escaped_site_name)
-            .replace(
-                "__TURNSTILE_SITE_KEY__",
-                escaped_turnstile_key.as_deref().unwrap_or(""),
-            );
+        let assets_dq = format!("\"{normalized_admin}/assets/");
+        let assets_sq = format!("'{normalized_admin}/assets/");
+        let favicon_dq = format!("\"{normalized_admin}/favicon.svg\"");
+        let favicon_sq = format!("'{normalized_admin}/favicon.svg'");
+        let turnstile_val = escaped_turnstile_key.as_deref().unwrap_or("");
+        let replacements = [
+            ("\"./assets/", assets_dq.as_str()),
+            ("'./assets/", assets_sq.as_str()),
+            ("\"./favicon.svg\"", favicon_dq.as_str()),
+            ("'./favicon.svg'", favicon_sq.as_str()),
+            ("__ADMIN_PATH__", normalized_admin.as_str()),
+            ("__SITE_NAME__", escaped_site_name.as_str()),
+            ("__TURNSTILE_SITE_KEY__", turnstile_val),
+        ];
+
+        // Split on __CSP_NONCE__ BEFORE single-pass substitution so literal placeholders inside
+        // PILOT_SITE_NAME (e.g. "__CSP_NONCE__" or "__TURNSTILE_SITE_KEY__") are never rewritten.
+        let nonce_template_segments: Vec<String> = index_str
+            .split("__CSP_NONCE__")
+            .map(|seg| replace_tokens_once(seg, &replacements))
+            .collect();
+        let rewritten_index_template = nonce_template_segments.join("__CSP_NONCE__");
 
         Ok(Self {
             admin_path: normalized_admin,
             dist_dir,
             rewritten_index_template,
+            nonce_template_segments,
             turnstile_enabled,
         })
     }
@@ -268,9 +309,7 @@ impl EmbeddedSpa {
         rand::rng().fill(&mut nonce_bytes);
         let nonce = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
 
-        let html = self
-            .rewritten_index_template
-            .replace("__CSP_NONCE__", &nonce);
+        let html = self.nonce_template_segments.join(&nonce);
         let csp = if self.turnstile_enabled {
             format!(
                 "default-src 'self'; script-src 'nonce-{nonce}' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
@@ -794,5 +833,79 @@ mod tests {
         .unwrap();
         assert!(body_on.contains(r#"name="app-site-name" content="Yuara API""#));
         assert!(body_on.contains(r#"name="app-turnstile-site-key" content="0x4AAAAAAA_TestKey""#));
+    }
+
+    #[tokio::test]
+    async fn site_name_containing_template_placeholders_is_not_double_replaced() {
+        let dist = tempfile::tempdir().unwrap();
+        let html = r#"<!doctype html><html><head>
+<meta name="app-admin-base" content="__ADMIN_PATH__" />
+<meta name="app-site-name" content="__SITE_NAME__" />
+<meta name="app-turnstile-site-key" content="__TURNSTILE_SITE_KEY__" />
+<title>__SITE_NAME__</title>
+</head><body><script type="module" src="./assets/app.js" nonce="__CSP_NONCE__"></script></body></html>"#;
+        std::fs::write(dist.path().join("index.html"), html).unwrap();
+
+        let tricky_name = "Brand __CSP_NONCE__ __TURNSTILE_SITE_KEY__ __ADMIN_PATH__";
+        let spa = EmbeddedSpa::with_options(
+            "/console",
+            Some(dist.path().to_path_buf()),
+            SpaRuntimeOptions {
+                site_name: tricky_name.to_string(),
+                turnstile_site_key: Some("0x4AAAAAAA_RealKey".to_string()),
+            },
+        )
+        .unwrap();
+
+        let resp = spa
+            .into_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/console/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let nonce = csp
+            .split("script-src 'nonce-")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+        let body = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+
+        assert!(
+            body.contains(&format!("<title>{tricky_name}</title>")),
+            "site_name placeholder literals were double-replaced in title: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                r#"<meta name="app-site-name" content="{tricky_name}" />"#
+            )),
+            "site_name placeholder literals were double-replaced in meta: {body}"
+        );
+        assert!(
+            body.contains(&format!(r#"nonce="{nonce}""#)),
+            "real script nonce must still be injected: {body}"
+        );
+        // The per-request random nonce MUST appear ONLY in the real script tag, NEVER leaked into site_name!
+        assert_eq!(body.matches(&nonce).count(), 1);
     }
 }

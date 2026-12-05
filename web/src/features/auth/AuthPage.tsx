@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input, PasswordInput } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { loginWithPassword, registerWithInvite } from "@/shared/api";
 import {
   formatBrandWordmark,
@@ -33,6 +34,61 @@ export interface AuthPageProps {
   onAuthenticated: (boot: BootstrapResponse) => void;
 }
 
+interface CaptchaSubmitControlProps {
+  blocked: boolean;
+  hintId: string;
+  hintText: string;
+  loading: boolean;
+  label: string;
+}
+
+function CaptchaSubmitControl({
+  blocked,
+  hintId,
+  hintText,
+  loading,
+  label,
+}: CaptchaSubmitControlProps) {
+  const button = (
+    <Button
+      type="submit"
+      variant="cta"
+      size="lg"
+      disabled={blocked}
+      loading={loading}
+      className="w-full"
+    >
+      {label}
+    </Button>
+  );
+
+  if (!blocked) {
+    return <div className="mt-1">{button}</div>;
+  }
+
+  return (
+    <div className="mt-1 flex flex-col gap-1.5">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            tabIndex={0}
+            role="group"
+            aria-label={`${label}（${hintText}）`}
+            aria-describedby={hintId}
+            className="block w-full rounded-md outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            {button}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>{hintText}</TooltipContent>
+      </Tooltip>
+      <p id={hintId} className="text-center text-xs text-muted-foreground">
+        {hintText}
+      </p>
+    </div>
+  );
+}
+
 export function AuthPage({ onAuthenticated }: AuthPageProps) {
   const { mode: themeMode, resolved: resolvedTheme, setMode: setThemeMode } = useTheme();
   const brandWordmark = formatBrandWordmark(resolveSiteName());
@@ -48,6 +104,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
   const resetTurnstile = () => {
     if (!turnstileSiteKey) return;
     setTurnstileToken(null);
+    setTurnstileState("loading");
     setTurnstileResetSeq((seq) => seq + 1);
   };
 
@@ -75,6 +132,7 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
       setLoginErrorBanner(null);
       setRegisterErrorBanner(null);
       setTurnstileToken(null);
+      setTurnstileState("loading");
     }
   };
 
@@ -301,33 +359,13 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
                   />
                 )}
 
-                <div className="mt-1 flex flex-col gap-1.5">
-                  <span
-                    tabIndex={isCaptchaBlocked ? 0 : undefined}
-                    aria-describedby={isCaptchaBlocked ? "login-captcha-hint" : undefined}
-                    title={isCaptchaBlocked ? captchaHintText : undefined}
-                    className="block w-full rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                  >
-                    <Button
-                      type="submit"
-                      variant="cta"
-                      size="lg"
-                      disabled={isCaptchaBlocked}
-                      loading={loginForm.formState.isSubmitting}
-                      className="w-full"
-                    >
-                      {loginForm.formState.isSubmitting ? "正在验证身份…" : "登录进入工作台"}
-                    </Button>
-                  </span>
-                  {isCaptchaBlocked && (
-                    <p
-                      id="login-captcha-hint"
-                      className="text-center text-xs text-muted-foreground"
-                    >
-                      {captchaHintText}
-                    </p>
-                  )}
-                </div>
+                <CaptchaSubmitControl
+                  blocked={isCaptchaBlocked}
+                  hintId="login-captcha-hint"
+                  hintText={captchaHintText}
+                  loading={loginForm.formState.isSubmitting}
+                  label={loginForm.formState.isSubmitting ? "正在验证身份…" : "登录进入工作台"}
+                />
               </form>
             ) : (
               <form
@@ -424,33 +462,13 @@ export function AuthPage({ onAuthenticated }: AuthPageProps) {
                   />
                 )}
 
-                <div className="mt-1 flex flex-col gap-1.5">
-                  <span
-                    tabIndex={isCaptchaBlocked ? 0 : undefined}
-                    aria-describedby={isCaptchaBlocked ? "register-captcha-hint" : undefined}
-                    title={isCaptchaBlocked ? captchaHintText : undefined}
-                    className="block w-full rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                  >
-                    <Button
-                      type="submit"
-                      variant="cta"
-                      size="lg"
-                      disabled={isCaptchaBlocked}
-                      loading={registerForm.formState.isSubmitting}
-                      className="w-full"
-                    >
-                      {registerForm.formState.isSubmitting ? "正在核销开户…" : "核销邀请码并开户"}
-                    </Button>
-                  </span>
-                  {isCaptchaBlocked && (
-                    <p
-                      id="register-captcha-hint"
-                      className="text-center text-xs text-muted-foreground"
-                    >
-                      {captchaHintText}
-                    </p>
-                  )}
-                </div>
+                <CaptchaSubmitControl
+                  blocked={isCaptchaBlocked}
+                  hintId="register-captcha-hint"
+                  hintText={captchaHintText}
+                  loading={registerForm.formState.isSubmitting}
+                  label={registerForm.formState.isSubmitting ? "正在核销开户…" : "核销邀请码并开户"}
+                />
               </form>
             )}
 

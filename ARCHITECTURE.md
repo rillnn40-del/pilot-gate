@@ -107,9 +107,9 @@ pilot-gate/
 
 1. **严格 Nonce CSP 与 HTML 模板注入**：
    - 管控面 HTML 每次请求生成 16 字节高熵 Base64 Nonce，默认下发 `Content-Security-Policy: default-src 'self'; script-src 'nonce-{NONCE}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`；仅当成对配置 Cloudflare Turnstile 时，额外放行 `https://challenges.cloudflare.com`（`script-src` 仍禁 `'self'`，并增设 `frame-src https://challenges.cloudflare.com`）。
-   - 渲染时全局重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}`、`__SITE_NAME__` → HTML 转义后的站点名、`__TURNSTILE_SITE_KEY__` → Site Key（未启用为空）及全部 `__CSP_NONCE__` 占位符；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
+   - 渲染时先按 `__CSP_NONCE__` 切段再执行单遍替换（重写 `./assets/` → `{ADMIN_PATH}/assets/`、`__ADMIN_PATH__` → `{ADMIN_PATH}`、`__SITE_NAME__` → HTML 转义后的站点名、`__TURNSTILE_SITE_KEY__` → Site Key，杜绝占位符二次替换），按请求拼接全部随机 Nonce；未知 `{ADMIN_PATH}/api/*` 路径一律返回结构化 `404` JSON，绝不回退为 SPA HTML。
 2. **双平面对偶错误信封**：
-   - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），人机验证缺失/失败返回 `400 CAPTCHA_REQUIRED` / `400 CAPTCHA_FAILED`，验签上游超时或故障按 Fail-closed 返回 `503 CAPTCHA_UNAVAILABLE`，乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
+   - **管控面（`{ADMIN_PATH}/api/*`）**：统一返回 `{ "error": { "code", "message", "requestId", "fields"?: {...} }, "serverNowMs": ... }`；严格区分 `401 INVALID_CREDENTIALS`（错密原地提示）与 `401 SESSION_EXPIRED`（会话失效集中收场），人机验证缺失/失败（生产态强验 `action` 与请求 `Host` 匹配的 `hostname`）返回 `400 CAPTCHA_REQUIRED` / `400 CAPTCHA_FAILED`，验签上游单总超时、超长读体或故障按 Fail-closed 返回 `503 CAPTCHA_UNAVAILABLE`（注册遇 `503` 不扣减 IP 限流配额），乐观锁版本冲突返回 `412 CONFLICT_STALE_VERSION`，限流返回 `429 RATE_LIMITED` + `Retry-After` 秒级头。
    - **数据面（`/v1/*`）**：OpenAI 路由返回 `{ "error": { "message", "type", "code" } }`，`/v1/messages*` 路由返回 Anthropic SDK 标准 `{ "type": "error", "error": { "type", "message" } }`（限流均携带 `Retry-After`）。
 3. **受控 SSE 四帧与心跳看门狗契约**：
    - `POST {ADMIN_PATH}/api/playground/completions` 按序发送扁平 JSON 帧 `event: meta` → `event: delta` → `event: done`（或异常时 `event: error`）。

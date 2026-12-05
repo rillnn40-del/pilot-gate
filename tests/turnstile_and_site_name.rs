@@ -314,3 +314,189 @@ async fn turnstile_guards_login_and_register_fail_closed_and_injects_site_name()
     assert_eq!(body["session"]["email"], "newuser@pilot.local");
     assert!(cookie.is_some());
 }
+
+#[test]
+fn docker_compose_forwards_site_name_and_turnstile_env_vars() {
+    let compose = include_str!("../docker-compose.yml");
+    for env_key in [
+        "PILOT_SITE_NAME",
+        "PILOT_TURNSTILE_SITE_KEY",
+        "PILOT_TURNSTILE_SECRET_KEY",
+    ] {
+        assert!(
+            compose.contains(env_key),
+            "docker-compose.yml must forward {env_key} to avoid silent fail-open in container deployments"
+        );
+    }
+}
+
+#[tokio::test]
+async fn turnstile_503_outage_does_not_consume_register_rate_limit_and_prod_enforces_action_and_hostname()
+ {
+    let dir = TempDir::new().unwrap();
+    let app_mock = Router::new().route(
+        "/siteverify",
+        post(|Json(payload): Json<Value>| async move {
+            match payload["response"].as_str().unwrap_or("") {
+                "tok_upstream_500" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "cloudflare outage" })),
+                ),
+                "tok_missing_action" => (
+                    StatusCode::OK,
+                    Json(json!({ "success": true, "hostname": "llm.example.com" })),
+                ),
+                "tok_wrong_host" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "success": true,
+                        "action": "login",
+                        "hostname": "evil.example.org"
+                    })),
+                ),
+                "tok_prod_ok" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "success": true,
+                        "action": "login",
+                        "hostname": "llm.example.com"
+                    })),
+                ),
+                "tok_register_ok" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "success": true,
+                        "action": "register",
+                        "hostname": "127.0.0.1"
+                    })),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    Json(json!({ "success": false, "error-codes": ["invalid-input-response"] })),
+                ),
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_mock).await;
+    });
+    let verify_url = format!("http://{addr}/siteverify");
+
+    // Part A: 12 consecutive Cloudflare 500 outages on /register must ALL return 503 (never 429)
+    // and must not block a subsequent valid registration.
+    let (_dev_state, dev_app) = setup_turnstile_app(&dir, verify_url.clone()).await;
+    for _ in 0..12 {
+        let (st, body, _) = post_json(
+            &dev_app,
+            "/console/api/auth/register",
+            json!({
+                "inviteCode": "INV-PILOT-2026",
+                "email": "outage-retry@pilot.local",
+                "displayName": "Outage Retry",
+                "password": "StrongUserPass#2026",
+                "turnstileToken": "tok_upstream_500"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "CAPTCHA_UNAVAILABLE");
+    }
+    let (st_ok, body_ok, cookie_ok) = post_json(
+        &dev_app,
+        "/console/api/auth/register",
+        json!({
+            "inviteCode": "INV-PILOT-2026",
+            "email": "outage-retry@pilot.local",
+            "displayName": "Outage Retry",
+            "password": "StrongUserPass#2026",
+            "turnstileToken": "tok_register_ok"
+        }),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+    assert_eq!(body_ok["session"]["email"], "outage-retry@pilot.local");
+    assert!(cookie_ok.is_some());
+
+    // Part B: Non-dev production mode enforces strict `action` + `hostname` binding against request Host
+    let prod_db_path = dir.path().join("turnstile_prod.db");
+    let prod_db_url = format!(
+        "sqlite://{}?mode=rwc",
+        prod_db_path.to_string_lossy().replace('\\', "/")
+    );
+    let dist_str = dir.path().join("dist").to_string_lossy().to_string();
+    let prod_cfg = AppConfig::parse_from([
+        "pilot-gate",
+        "--allow-private-upstream",
+        "--database-url",
+        &prod_db_url,
+        "--dist-dir",
+        &dist_str,
+        "--master-key",
+        "bW9jay1wcm9kLW1hc3Rlci1rZXktMzItYnl0ZXMtaGVyZQ==",
+        "--admin-email",
+        "admin@llm.example.com",
+        "--admin-password",
+        "ProdAdminPass#2026!",
+        "--turnstile-site-key",
+        "0x4AAAAAAA_ProdSiteKey",
+        "--turnstile-secret-key",
+        "0x4AAAAAAA_ProdSecretKey",
+    ])
+    .unwrap();
+    let prod_db = DbPools::connect(&prod_cfg.database_url).await.unwrap();
+    prod_db.run_migrations().await.unwrap();
+    ensure_bootstrap_accounts(&prod_cfg, &prod_db)
+        .await
+        .unwrap();
+    let prod_state = AppState::new(prod_cfg, prod_db)
+        .unwrap()
+        .with_turnstile_verify_url(verify_url);
+    let prod_app = build_app(prod_state).unwrap();
+
+    let post_prod_login = |token: &'static str| {
+        let app = prod_app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/console/api/auth/login")
+                        .header(header::HOST, "llm.example.com:443")
+                        .header(header::ORIGIN, "https://llm.example.com")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "email": "admin@llm.example.com",
+                                "password": "ProdAdminPass#2026!",
+                                "turnstileToken": token
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            (status, json)
+        }
+    };
+
+    // Missing `action` in production MUST fail-closed (400 CAPTCHA_FAILED)
+    let (st_no_action, body_no_action) = post_prod_login("tok_missing_action").await;
+    assert_eq!(st_no_action, StatusCode::BAD_REQUEST);
+    assert_eq!(body_no_action["error"]["code"], "CAPTCHA_FAILED");
+
+    // Mismatched `hostname` in production MUST fail-closed (400 CAPTCHA_FAILED)
+    let (st_wrong_host, body_wrong_host) = post_prod_login("tok_wrong_host").await;
+    assert_eq!(st_wrong_host, StatusCode::BAD_REQUEST);
+    assert_eq!(body_wrong_host["error"]["code"], "CAPTCHA_FAILED");
+
+    // Exact matching `action` + `hostname` succeeds (200 OK)
+    let (st_prod_ok, body_prod_ok) = post_prod_login("tok_prod_ok").await;
+    assert_eq!(st_prod_ok, StatusCode::OK);
+    assert_eq!(body_prod_ok["session"]["email"], "admin@llm.example.com");
+}

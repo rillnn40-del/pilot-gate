@@ -13,6 +13,20 @@ const DEV_ADMIN_EMAIL: &str = "admin@pilot.local";
 const DEV_ADMIN_PASSWORD: &str = "pilot-admin-dev";
 pub const DEFAULT_SITE_NAME: &str = "Pilot Gate";
 
+const CLOUDFLARE_DUMMY_TURNSTILE_SITE_KEYS: &[&str] = &[
+    "1x00000000000000000000AA",
+    "2x00000000000000000000AB",
+    "1x00000000000000000000BB",
+    "2x00000000000000000000BB",
+    "3x00000000000000000000FF",
+];
+
+const CLOUDFLARE_DUMMY_TURNSTILE_SECRET_KEYS: &[&str] = &[
+    "1x0000000000000000000000000000000AA",
+    "2x0000000000000000000000000000000AA",
+    "3x0000000000000000000000000000000AA",
+];
+
 const WEAK_MASTER_KEYS: &[&str] = &[
     "changeme",
     "dev-secret",
@@ -433,6 +447,7 @@ impl AppConfig {
         let (turnstile_site_key, turnstile_secret_key) = parse_turnstile_config(
             args.turnstile_site_key.as_deref(),
             args.turnstile_secret_key.as_deref(),
+            args.dev,
         )?;
         let cookie_secure = args.cookie_secure.unwrap_or(!args.dev);
 
@@ -517,6 +532,7 @@ fn parse_site_name(raw: Option<&str>) -> Result<String, ConfigError> {
 fn parse_turnstile_config(
     site_raw: Option<&str>,
     secret_raw: Option<&str>,
+    dev_mode: bool,
 ) -> Result<(Option<String>, Option<String>), ConfigError> {
     let site = site_raw.map(str::trim).filter(|s| !s.is_empty());
     let secret = secret_raw.map(str::trim).filter(|s| !s.is_empty());
@@ -543,6 +559,15 @@ fn parse_turnstile_config(
             if secret_key.len() > 256 || secret_key.chars().any(|c| !c.is_ascii_graphic()) {
                 return Err(ConfigError::InvalidTurnstileConfig(
                     "PILOT_TURNSTILE_SECRET_KEY must contain only printable non-whitespace ASCII (max 256 bytes)"
+                        .to_string(),
+                ));
+            }
+            if !dev_mode
+                && (CLOUDFLARE_DUMMY_TURNSTILE_SITE_KEYS.contains(&site_key)
+                    || CLOUDFLARE_DUMMY_TURNSTILE_SECRET_KEYS.contains(&secret_key))
+            {
+                return Err(ConfigError::InvalidTurnstileConfig(
+                    "Cloudflare dummy Turnstile testing keys are forbidden outside --dev mode"
                         .to_string(),
                 ));
             }
@@ -1180,5 +1205,23 @@ mod tests {
             !dbg.contains("SuperSecretKey99"),
             "Debug output leaked turnstile_secret_key: {dbg}"
         );
+
+        // Production mode rejects Cloudflare always-pass/always-fail dummy testing keys
+        let mut prod_dummy = prod_base_args();
+        prod_dummy.turnstile_site_key = Some("1x00000000000000000000AA".to_string());
+        prod_dummy.turnstile_secret_key = Some("1x0000000000000000000000000000000AA".to_string());
+        assert!(matches!(
+            AppConfig::from_cli_args(prod_dummy).unwrap_err(),
+            ConfigError::InvalidTurnstileConfig(_)
+        ));
+
+        // Dev mode allows Cloudflare official dummy testing keys for local workflows
+        let mut dev_dummy = CliArgs {
+            dev: true,
+            ..CliArgs::default()
+        };
+        dev_dummy.turnstile_site_key = Some("1x00000000000000000000AA".to_string());
+        dev_dummy.turnstile_secret_key = Some("1x0000000000000000000000000000000AA".to_string());
+        assert!(AppConfig::from_cli_args(dev_dummy).is_ok());
     }
 }

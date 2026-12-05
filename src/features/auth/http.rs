@@ -371,6 +371,7 @@ async fn login_handler(
     }
 
     let normalized_email = trimmed_email.to_ascii_lowercase();
+    let request_host = extract_single_header(&headers, header::HOST)?;
     let peer_ip = extract_client_ip_key(&extensions, &headers, &state.config.trusted_proxies);
     state.auth_limiter.consume_api(
         &format!("login:ip:{peer_ip}"),
@@ -387,6 +388,7 @@ async fn login_handler(
         &state,
         req.turnstile_token.as_deref(),
         &peer_ip,
+        request_host,
         TURNSTILE_ACTION_LOGIN,
     )
     .await?;
@@ -481,17 +483,23 @@ async fn register_handler(
         }
     };
 
+    let request_host = extract_single_header(&headers, header::HOST)?;
     if let Err(captcha_err) = verify_turnstile_if_enabled(
         &state,
         req.turnstile_token.as_deref(),
         &peer_ip,
+        request_host,
         TURNSTILE_ACTION_REGISTER,
     )
     .await
     {
-        state
-            .auth_limiter
-            .consume_api(&reg_key, REGISTER_IP_RPM, reg_limit_msg)?;
+        // Only consume rate-limit quota on client-side missing/invalid tokens;
+        // do not penalize legitimate users with 429 during Cloudflare 503 outages.
+        if captcha_err.status != StatusCode::SERVICE_UNAVAILABLE {
+            state
+                .auth_limiter
+                .consume_api(&reg_key, REGISTER_IP_RPM, reg_limit_msg)?;
+        }
         return Err(captcha_err);
     }
 
