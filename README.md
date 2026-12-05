@@ -55,7 +55,7 @@ sudo chmod 600 /etc/pilot-gate/pilot-gate.env
 ```bash
 sudo tee /etc/systemd/system/pilot-gate.service >/dev/null <<'EOF'
 [Unit]
-Description=Pilot Gate OpenAI-Compatible LLM Gateway
+Description=Pilot Gate Multi-Protocol LLM Gateway (OpenAI & Anthropic)
 After=network-online.target
 Wants=network-online.target
 
@@ -192,6 +192,17 @@ server {
 
 ### 第 3 步：接入 Claude Code、Codex CLI 或官方 SDK
 
+#### 数据面原生接口速查
+
+| 协议体系 | 端点 | 客户端 Base URL 规范 | 鉴权头（二选一） | 说明 |
+|---|---|---|---|---|
+| **Anthropic / Claude** | `POST /v1/messages` | `https://llm.example.com`（**不含 `/v1`**） | `x-api-key` 或 `Authorization: Bearer` | 原生消息流式/非流式，支持 Prompt Caching 拆分计费 |
+| **Anthropic / Claude** | `POST /v1/messages/count_tokens` | `https://llm.example.com`（**不含 `/v1`**） | `x-api-key` 或 `Authorization: Bearer` | Token 计数免费不扣费，上游 404/501 时自动估算兜底 |
+| **OpenAI 兼容** | `POST /v1/chat/completions` | `https://llm.example.com/v1`（**含 `/v1`**） | `Authorization: Bearer` 或 `x-api-key` | 兼容标准对话与推理流，支持缓存命中折扣计费 |
+| **OpenAI Responses** | `POST /v1/responses` | `https://llm.example.com/v1`（**含 `/v1`**） | `Authorization: Bearer` 或 `x-api-key` | 原生适配 Codex CLI / Responses API，不注入非标 `stream_options` |
+| **OpenAI Embeddings** | `POST /v1/embeddings` | `https://llm.example.com/v1`（**含 `/v1`**） | `Authorization: Bearer` 或 `x-api-key` | 文本向量化按输入 Token 精确结算 |
+| **通用模型清单** | `GET /v1/models` | `https://llm.example.com/v1` | `Authorization: Bearer` 或 `x-api-key` | 按子 Key 白名单与健康渠道聚合返回可用模型 |
+
 **Claude Code 原生接入（`POST /v1/messages` + `count_tokens` + Prompt Caching）**
 
 ```bash
@@ -199,6 +210,39 @@ server {
 export ANTHROPIC_BASE_URL="https://llm.example.com"
 export ANTHROPIC_AUTH_TOKEN="sk-pilot-your-subkey"
 claude
+```
+
+**cURL Claude 原生消息接口（`POST /v1/messages`）**
+
+```bash
+curl https://llm.example.com/v1/messages \
+  -H "x-api-key: sk-pilot-your-subkey" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-opus-5-5",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [{"role": "user", "content": "用一句话介绍 Rust 所有权机制"}]
+  }'
+```
+
+**Python 官方 `anthropic` SDK 零改代码接入**
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="https://llm.example.com",  # 不含 /v1
+    api_key="sk-pilot-your-subkey",
+)
+
+message = client.messages.create(
+    model="claude-opus-5-5",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(message.content[0].text)
 ```
 
 **Codex CLI / OpenAI Responses API 接入（`POST /v1/responses`）**
@@ -316,6 +360,7 @@ cargo run --bin pilot-gate --features embed-assets -- --dev
 
 - 演示管理员：`admin@pilot.local` / `pilot-admin-dev`
 - 演示普通租户：`demo@pilot.local` / `pilot-user-dev`
+- 默认预置模型目录：`gpt-6.2-sol`、`gpt-6.2-astra`、`claude-opus-5-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`、`deepseek-v4-pro`、`deepseek-v4-flash`、`text-embedding-3-small`
 
 若单独调整前端界面，可直接启动内置有状态 Mock API 的 Vite 开发服务器（无需启动 Rust 后端）：
 

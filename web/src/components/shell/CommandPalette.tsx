@@ -20,7 +20,7 @@ import {
   CommandList,
   CommandShortcut,
 } from "@/components/ui/command";
-import { getDataPlaneBaseUrl } from "@/shared/api";
+import { getAnthropicBaseUrl, getDataPlaneBaseUrl } from "@/shared/api";
 import { copyText } from "@/shared/format";
 import { POLL_INTERVAL_LABELS, type PollIntervalSec } from "@/shared/polling";
 import { type ThemeMode, useTheme } from "@/shared/theme";
@@ -65,6 +65,17 @@ export function CommandPalette({
       toast.success("已复制网关 /v1 Base URL", { description: baseUrl });
     } else {
       toast.error("复制失败，请手动复制网关地址", { description: baseUrl });
+    }
+  };
+
+  const handleCopyAnthropicBaseUrl = async () => {
+    const baseUrl = getAnthropicBaseUrl();
+    onOpenChange(false);
+    const ok = await copyText(baseUrl);
+    if (ok) {
+      toast.success("已复制 Claude / Anthropic Base URL（不含 /v1）", { description: baseUrl });
+    } else {
+      toast.error("复制失败，请手动复制 Claude 接入地址", { description: baseUrl });
     }
   };
 
@@ -116,11 +127,18 @@ export function CommandPalette({
 
         <CommandGroup heading="快捷操作">
           <CommandItem
-            value="复制网关 /v1 Base URL OpenAI SDK endpoint"
+            value="复制网关 /v1 Base URL OpenAI Codex SDK endpoint"
             onSelect={() => void handleCopyBaseUrl()}
           >
             <CopyIcon className="text-muted-foreground" />
-            <span>复制网关 /v1 Base URL</span>
+            <span>复制 OpenAI 兼容 /v1 Base URL</span>
+          </CommandItem>
+          <CommandItem
+            value="复制 Claude Anthropic Base URL Claude Code /v1/messages endpoint"
+            onSelect={() => void handleCopyAnthropicBaseUrl()}
+          >
+            <CopyIcon className="text-muted-foreground" />
+            <span>复制 Claude / Anthropic Base URL（不含 /v1）</span>
           </CommandItem>
           <CommandItem
             value="立即同步当前数据 刷新缓存 Sync Refresh"

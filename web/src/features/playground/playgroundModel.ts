@@ -32,7 +32,7 @@ export type PlaygroundPhase =
 
 export type CredentialMode = "keyId" | "rawKey";
 
-export type CodeSnippetLang = "curl" | "python";
+export type CodeSnippetLang = "curl" | "python" | "claude-curl" | "anthropic-python";
 
 export type CodeTokenKind = "plain" | "str" | "key" | "kw" | "flag";
 
@@ -810,7 +810,7 @@ export function buildCurlTokens({ baseUrl, draft, keyMask }: BuildCodeTokensPara
     draft.credentialMode === "rawKey"
       ? maskApiKeyForPreview(draft.rawApiKey)
       : maskApiKeyForPreview(keyMask);
-  const model = draft.model.trim() || "gpt-4o-mini";
+  const model = draft.model.trim() || "gpt-6.2-sol";
   const messages = buildMessagesFromDraft(draft);
   const maxTokensLit = formatNumberLiteral(draft.maxTokens, DEFAULT_MAX_TOKENS);
   const temperatureLit = formatNumberLiteral(draft.temperature, DEFAULT_TEMPERATURE);
@@ -884,7 +884,7 @@ export function buildPythonSdkTokens({
     draft.credentialMode === "rawKey"
       ? maskApiKeyForPreview(draft.rawApiKey)
       : maskApiKeyForPreview(keyMask);
-  const model = draft.model.trim() || "gpt-4o-mini";
+  const model = draft.model.trim() || "gpt-6.2-sol";
   const messages = buildMessagesFromDraft(draft);
   const maxTokensLit = formatNumberLiteral(draft.maxTokens, DEFAULT_MAX_TOKENS);
   const temperatureLit = formatNumberLiteral(draft.temperature, DEFAULT_TEMPERATURE);
@@ -959,6 +959,197 @@ export function buildPythonSdkTokens({
     );
   } else {
     tokens.push({ kind: "plain", text: "print(response.choices[0].message.content)" });
+  }
+
+  return tokens;
+}
+
+function normalizeAnthropicOrigin(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
+}
+
+export function buildClaudeCurlTokens({
+  baseUrl,
+  draft,
+  keyMask,
+}: BuildCodeTokensParams): CodeToken[] {
+  const cleanOrigin = normalizeAnthropicOrigin(baseUrl);
+  const endpoint = `${cleanOrigin}/v1/messages`;
+  const effectiveMask =
+    draft.credentialMode === "rawKey"
+      ? maskApiKeyForPreview(draft.rawApiKey)
+      : maskApiKeyForPreview(keyMask);
+  const model = draft.model.trim() || "claude-opus-5-5";
+  const systemPrompt = draft.systemPrompt.trim();
+  const userContent = draft.userPrompt.trim() || DEFAULT_USER_PROMPT;
+  const maxTokensLit = formatNumberLiteral(draft.maxTokens, DEFAULT_MAX_TOKENS);
+  const temperatureLit = formatNumberLiteral(draft.temperature, DEFAULT_TEMPERATURE);
+
+  const tokens: CodeToken[] = [
+    { kind: "kw", text: "curl" },
+    { kind: "plain", text: " " },
+    { kind: "flag", text: draft.stream ? "-N -X POST" : "-X POST" },
+    { kind: "plain", text: " " },
+    { kind: "str", text: `"${escapeDoubleQuotedShell(endpoint)}"` },
+    { kind: "plain", text: " \\\n  " },
+    { kind: "flag", text: "-H" },
+    { kind: "plain", text: " " },
+    { kind: "str", text: '"Content-Type: application/json"' },
+    { kind: "plain", text: " \\\n  " },
+    { kind: "flag", text: "-H" },
+    { kind: "plain", text: " " },
+    { kind: "str", text: `"x-api-key: ${escapeDoubleQuotedShell(effectiveMask)}"` },
+    { kind: "plain", text: " \\\n  " },
+    { kind: "flag", text: "-H" },
+    { kind: "plain", text: " " },
+    { kind: "str", text: '"anthropic-version: 2023-06-01"' },
+    { kind: "plain", text: " \\\n  " },
+    { kind: "flag", text: "-d" },
+    { kind: "plain", text: " '{\n    " },
+    { kind: "key", text: '"model"' },
+    { kind: "plain", text: ": " },
+    { kind: "str", text: toShellSingleQuotedJsonStr(model) },
+    { kind: "plain", text: ",\n    " },
+    { kind: "key", text: '"max_tokens"' },
+    { kind: "plain", text: ": " },
+    { kind: "kw", text: maxTokensLit },
+    { kind: "plain", text: ",\n    " },
+    { kind: "key", text: '"temperature"' },
+    { kind: "plain", text: ": " },
+    { kind: "kw", text: temperatureLit },
+    { kind: "plain", text: ",\n    " },
+    { kind: "key", text: '"stream"' },
+    { kind: "plain", text: ": " },
+    { kind: "kw", text: draft.stream ? "true" : "false" },
+  ];
+
+  if (systemPrompt.length > 0) {
+    tokens.push(
+      { kind: "plain", text: ",\n    " },
+      { kind: "key", text: '"system"' },
+      { kind: "plain", text: ": " },
+      { kind: "str", text: toShellSingleQuotedJsonStr(systemPrompt) },
+    );
+  }
+
+  tokens.push(
+    { kind: "plain", text: ",\n    " },
+    { kind: "key", text: '"messages"' },
+    { kind: "plain", text: ": [\n      { " },
+    { kind: "key", text: '"role"' },
+    { kind: "plain", text: ": " },
+    { kind: "str", text: '"user"' },
+    { kind: "plain", text: ", " },
+    { kind: "key", text: '"content"' },
+    { kind: "plain", text: ": " },
+    { kind: "str", text: toShellSingleQuotedJsonStr(userContent) },
+    { kind: "plain", text: " }\n    ]\n  }'" },
+  );
+
+  return tokens;
+}
+
+export function buildAnthropicSdkTokens({
+  baseUrl,
+  draft,
+  keyMask,
+}: BuildCodeTokensParams): CodeToken[] {
+  const cleanOrigin = normalizeAnthropicOrigin(baseUrl);
+  const effectiveMask =
+    draft.credentialMode === "rawKey"
+      ? maskApiKeyForPreview(draft.rawApiKey)
+      : maskApiKeyForPreview(keyMask);
+  const model = draft.model.trim() || "claude-opus-5-5";
+  const systemPrompt = draft.systemPrompt.trim();
+  const userContent = draft.userPrompt.trim() || DEFAULT_USER_PROMPT;
+  const maxTokensLit = formatNumberLiteral(draft.maxTokens, DEFAULT_MAX_TOKENS);
+  const temperatureLit = formatNumberLiteral(draft.temperature, DEFAULT_TEMPERATURE);
+
+  const tokens: CodeToken[] = [
+    { kind: "kw", text: "from" },
+    { kind: "plain", text: " anthropic " },
+    { kind: "kw", text: "import" },
+    { kind: "plain", text: " Anthropic\n\nclient = Anthropic(\n    " },
+    { kind: "flag", text: "base_url" },
+    { kind: "plain", text: "=" },
+    { kind: "str", text: toPythonStringLiteral(cleanOrigin) },
+    { kind: "plain", text: ",\n    " },
+    { kind: "flag", text: "api_key" },
+    { kind: "plain", text: "=" },
+    { kind: "str", text: toPythonStringLiteral(effectiveMask) },
+    { kind: "plain", text: ",\n)\n\n" },
+  ];
+
+  const indent = draft.stream ? "    " : "";
+  if (draft.stream) {
+    tokens.push(
+      { kind: "kw", text: "with" },
+      { kind: "plain", text: " client.messages.stream(\n" },
+    );
+  } else {
+    tokens.push({ kind: "plain", text: "message = client.messages.create(\n" });
+  }
+
+  tokens.push(
+    { kind: "plain", text: `${indent}    ` },
+    { kind: "flag", text: "model" },
+    { kind: "plain", text: "=" },
+    { kind: "str", text: toPythonStringLiteral(model) },
+    { kind: "plain", text: `,\n${indent}    ` },
+    { kind: "flag", text: "max_tokens" },
+    { kind: "plain", text: "=" },
+    { kind: "kw", text: maxTokensLit },
+    { kind: "plain", text: `,\n${indent}    ` },
+    { kind: "flag", text: "temperature" },
+    { kind: "plain", text: "=" },
+    { kind: "kw", text: temperatureLit },
+    { kind: "plain", text: ",\n" },
+  );
+
+  if (systemPrompt.length > 0) {
+    tokens.push(
+      { kind: "plain", text: `${indent}    ` },
+      { kind: "flag", text: "system" },
+      { kind: "plain", text: "=" },
+      { kind: "str", text: toPythonStringLiteral(systemPrompt) },
+      { kind: "plain", text: ",\n" },
+    );
+  }
+
+  tokens.push(
+    { kind: "plain", text: `${indent}    ` },
+    { kind: "flag", text: "messages" },
+    { kind: "plain", text: `=[\n${indent}        {` },
+    { kind: "key", text: '"role"' },
+    { kind: "plain", text: ": " },
+    { kind: "str", text: '"user"' },
+    { kind: "plain", text: ", " },
+    { kind: "key", text: '"content"' },
+    { kind: "plain", text: ": " },
+    { kind: "str", text: toPythonStringLiteral(userContent) },
+    { kind: "plain", text: `},\n${indent}    ],\n` },
+  );
+
+  if (draft.stream) {
+    tokens.push(
+      { kind: "plain", text: ") " },
+      { kind: "kw", text: "as" },
+      { kind: "plain", text: " stream:\n    " },
+      { kind: "kw", text: "for" },
+      { kind: "plain", text: " text " },
+      { kind: "kw", text: "in" },
+      { kind: "plain", text: " stream.text_stream:\n        print(text, " },
+      { kind: "flag", text: "end" },
+      { kind: "plain", text: "=" },
+      { kind: "str", text: '""' },
+      { kind: "plain", text: ", " },
+      { kind: "flag", text: "flush" },
+      { kind: "plain", text: "=" },
+      { kind: "kw", text: "True" },
+      { kind: "plain", text: ")" },
+    );
+  } else {
+    tokens.push({ kind: "plain", text: ")\n\nprint(message.content[0].text)" });
   }
 
   return tokens;

@@ -120,6 +120,15 @@ export function getDataPlaneBaseUrl(origin?: string): string {
   return `${baseOrigin.replace(/\/+$/, "")}/v1`;
 }
 
+/**
+ * Anthropic / Claude 原生 SDK 与 Claude Code 接入基地址（不含 `/v1`，客户端会自动拼接 `/v1/messages`）。
+ */
+export function getAnthropicBaseUrl(origin?: string): string {
+  const baseOrigin =
+    origin ?? (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:3000");
+  return baseOrigin.replace(/\/+$/, "");
+}
+
 export interface ApiRequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;

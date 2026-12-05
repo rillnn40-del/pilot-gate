@@ -22,7 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { ApiClientError, getDataPlaneBaseUrl } from "@/shared/api";
+import { ApiClientError, getAnthropicBaseUrl, getDataPlaneBaseUrl } from "@/shared/api";
 import {
   copyText,
   formatInteger,
@@ -286,9 +286,17 @@ export function CreateKeyDialog({ open, onOpenChange, availableModels }: CreateK
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-muted-foreground">数据面 Base URL</dt>
+                  <dt className="text-muted-foreground">OpenAI / Codex Base URL</dt>
                   <dd className="mt-1 truncate font-mono text-sm text-foreground">
                     {getDataPlaneBaseUrl()}
+                  </dd>
+                </div>
+                <div className="col-span-2 border-t pt-2.5">
+                  <dt className="text-muted-foreground">
+                    Claude / Anthropic Base URL（Claude Code 填此根域名，不含 /v1）
+                  </dt>
+                  <dd className="mt-1 truncate font-mono text-sm text-foreground">
+                    {getAnthropicBaseUrl()}
                   </dd>
                 </div>
               </dl>

@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { AvailableModelDto, VirtualKeyDto } from "../../shared/types";
 
 import {
+  buildAnthropicSdkTokens,
+  buildClaudeCurlTokens,
   buildCurlTokens,
   buildMetadataCapsules,
   buildPlaygroundRequest,
@@ -376,6 +378,51 @@ describe("playgroundModel — 零内联 HTML 拼接结构化代码分词器与�
     expect(pyText).toContain('api_key="sk-pilot-7f3a...9c1d"');
     expect(pyText).toContain("from openai import OpenAI");
     expect(pyText).toContain("stream=True");
+
+    const claudeDraft = makeDraft({
+      model: "claude-opus-5-5",
+      credentialMode: "rawKey",
+      rawApiKey: rawSecret,
+      userPrompt: "It's $(whoami) Claude test",
+    });
+
+    const claudeCurlTokens = buildClaudeCurlTokens({
+      baseUrl: "http://127.0.0.1:3000/v1",
+      draft: claudeDraft,
+      keyMask: null,
+    });
+    const claudeCurlText = tokensToPlainText(claudeCurlTokens);
+    expect(claudeCurlText).not.toContain(rawSecret);
+    expect(claudeCurlText).toContain("http://127.0.0.1:3000/v1/messages");
+    expect(claudeCurlText).not.toContain("/v1/v1");
+    expect(claudeCurlText).toContain('x-api-key: sk-pilot-7f3a...9c1d');
+    expect(claudeCurlText).toContain("anthropic-version: 2023-06-01");
+    expect(claudeCurlText).toContain('"system": "You are a concise assistant."');
+    expect(claudeCurlText).toContain("'\\''");
+
+    const antPyStreamText = tokensToPlainText(
+      buildAnthropicSdkTokens({
+        baseUrl: "http://127.0.0.1:3000/v1",
+        draft: claudeDraft,
+        keyMask: null,
+      }),
+    );
+    expect(antPyStreamText).not.toContain(rawSecret);
+    expect(antPyStreamText).toContain("from anthropic import Anthropic");
+    expect(antPyStreamText).toContain('base_url="http://127.0.0.1:3000"');
+    expect(antPyStreamText).toContain('api_key="sk-pilot-7f3a...9c1d"');
+    expect(antPyStreamText).toContain("client.messages.stream(");
+
+    const antPyNonStreamText = tokensToPlainText(
+      buildAnthropicSdkTokens({
+        baseUrl: "http://127.0.0.1:3000",
+        draft: { ...claudeDraft, stream: false, systemPrompt: "" },
+        keyMask: null,
+      }),
+    );
+    expect(antPyNonStreamText).toContain("client.messages.create(");
+    expect(antPyNonStreamText).not.toContain("system=");
+    expect(antPyNonStreamText).toContain("print(message.content[0].text)");
   });
 
   it("子 Key 可用性过滤、草稿校验与请求体构造严格二选一 virtualKeyId / rawApiKey", () => {

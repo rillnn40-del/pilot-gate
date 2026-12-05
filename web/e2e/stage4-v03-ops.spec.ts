@@ -199,6 +199,32 @@ test.describe("Stage 4 v0.3 Ops — 渠道双协议与一键测活、未核销�
     await selfPwDialog.getByRole("button", { name: "确认修改密码" }).click();
     await expect(selfPwDialog).toBeHidden();
 
+    // 4. 验证 API Keys 与调试台双协议接口展示（OpenAI + Claude 原生 /v1/messages 与 Anthropic SDK）
+    await page
+      .getByRole("navigation", { name: "控制台主导航" })
+      .getByRole("link", { name: /我的 API Keys/ })
+      .click();
+    await expect(page.getByText("Anthropic 原生（/v1/messages）")).toBeVisible();
+    await expect(page.getByRole("button", { name: "复制 Claude / Anthropic Base URL" })).toBeVisible();
+
+    await page
+      .getByRole("navigation", { name: "控制台主导航" })
+      .getByRole("link", { name: /流式调试台/ })
+      .click();
+    await page.getByRole("radio", { name: "Claude cURL" }).click();
+    const claudeCurlPre = page.getByLabel("Claude 原生 cURL 接入代码");
+    await expect(claudeCurlPre).toContainText("/v1/messages");
+    await expect(claudeCurlPre).toContainText("x-api-key:");
+    await expect(claudeCurlPre).toContainText("anthropic-version: 2023-06-01");
+
+    await page.getByRole("radio", { name: "Claude SDK" }).click();
+    const claudeSdkPre = page.getByLabel("Python Anthropic SDK 接入代码");
+    await expect(claudeSdkPre).toContainText("from anthropic import Anthropic");
+    await expect(claudeSdkPre).toContainText("client.messages.stream");
+
+    const claudeUiAxe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
+    expect(claudeUiAxe.violations).toEqual([]);
+
     expect(consoleErrors).toEqual([]);
   });
 });

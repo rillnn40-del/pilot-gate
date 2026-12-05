@@ -23,7 +23,7 @@ import { Panel } from "@/components/ui/panel";
 import { Skeleton, useDelayedFlag } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ApiClientError } from "@/shared/api";
+import { ApiClientError, getAnthropicBaseUrl, getDataPlaneBaseUrl } from "@/shared/api";
 import {
   copyText,
   formatInteger,
@@ -90,15 +90,46 @@ export function KeysPage() {
   const [revokingKey, setRevokingKey] = useState<VirtualKeyDto | null>(null);
 
   const [copiedMaskId, setCopiedMaskId] = useState<string | null>(null);
+  const [copiedEndpoint, setCopiedEndpoint] = useState<"openai" | "anthropic" | null>(null);
   const copyMaskTimerRef = useRef<number | null>(null);
+  const copyEndpointTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyMaskTimerRef.current !== null) {
         window.clearTimeout(copyMaskTimerRef.current);
       }
+      if (copyEndpointTimerRef.current !== null) {
+        window.clearTimeout(copyEndpointTimerRef.current);
+      }
     };
   }, []);
+
+  const openaiBaseUrl = getDataPlaneBaseUrl();
+  const anthropicBaseUrl = getAnthropicBaseUrl();
+
+  const handleCopyEndpoint = async (protocol: "openai" | "anthropic") => {
+    const targetUrl = protocol === "anthropic" ? anthropicBaseUrl : openaiBaseUrl;
+    const ok = await copyText(targetUrl);
+    if (ok) {
+      setCopiedEndpoint(protocol);
+      if (copyEndpointTimerRef.current !== null) {
+        window.clearTimeout(copyEndpointTimerRef.current);
+      }
+      copyEndpointTimerRef.current = window.setTimeout(() => {
+        setCopiedEndpoint(null);
+        copyEndpointTimerRef.current = null;
+      }, 1600);
+      toast.success(
+        protocol === "anthropic"
+          ? "已复制 Claude / Anthropic 接入地址（不含 /v1）"
+          : "已复制 OpenAI 兼容接入地址",
+        { description: targetUrl },
+      );
+    } else {
+      toast.error("复制接口地址失败", { description: targetUrl });
+    }
+  };
 
   const keysData = keysQuery.data;
   const allKeys = keysData?.keys ?? [];
@@ -145,6 +176,58 @@ export function KeysPage() {
           </Button>
         </div>
       </header>
+
+      {/* 双协议网关接口地址速查条（OpenAI 兼容 + Claude 原生） */}
+      <div className="surface grid gap-2.5 p-3 md:grid-cols-2">
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="outline" className="font-mono text-[10px]">
+                OpenAI
+              </Badge>
+              <span className="font-medium text-foreground">Chat / Responses / Embeddings</span>
+            </div>
+            <code className="mt-1 block break-all font-mono text-ink-2">{openaiBaseUrl}</code>
+          </div>
+          <IconAction
+            label="复制 OpenAI 兼容 Base URL"
+            size="icon-xs"
+            onClick={() => void handleCopyEndpoint("openai")}
+          >
+            {copiedEndpoint === "openai" ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+          </IconAction>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="outline" className="font-mono text-[10px]">
+                Claude
+              </Badge>
+              <span className="font-medium text-foreground">Anthropic 原生（/v1/messages）</span>
+            </div>
+            <div className="mt-1 flex flex-wrap items-baseline gap-x-2">
+              <code className="break-all font-mono text-ink-2">{anthropicBaseUrl}</code>
+              <span className="text-muted-foreground">Claude Code / SDK 填根域名，不含 /v1</span>
+            </div>
+          </div>
+          <IconAction
+            label="复制 Claude / Anthropic Base URL"
+            size="icon-xs"
+            onClick={() => void handleCopyEndpoint("anthropic")}
+          >
+            {copiedEndpoint === "anthropic" ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+          </IconAction>
+        </div>
+      </div>
 
       {/* 搜索与状态分段筛选栏（常驻挂载，保证全局 '/' 快捷键在任何态下均可即时聚焦） */}
       <div className="surface flex flex-wrap items-center justify-between gap-3 p-3">

@@ -6,10 +6,12 @@ import { toast } from "sonner";
 import { Button, IconAction } from "@/components/ui/button";
 import { Panel } from "@/components/ui/panel";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { getDataPlaneBaseUrl } from "@/shared/api";
+import { getAnthropicBaseUrl, getDataPlaneBaseUrl } from "@/shared/api";
 import { copyText } from "@/shared/format";
 
 import {
+  buildAnthropicSdkTokens,
+  buildClaudeCurlTokens,
   buildCurlTokens,
   buildPythonSdkTokens,
   type CodeSnippetLang,
@@ -26,6 +28,45 @@ const CODE_TOKEN_CLASS: Record<CodeTokenKind, string> = {
   flag: "text-code-flag",
 };
 
+const CODE_LANG_META: Record<
+  CodeSnippetLang,
+  { header: string; toastLabel: string; copyAria: string; preAria: string }
+> = {
+  curl: {
+    header: "OPENAI CURL · /V1/CHAT/COMPLETIONS",
+    toastLabel: "OpenAI cURL",
+    copyAria: "复制 OpenAI cURL 代码片段",
+    preAria: "OpenAI cURL 接入代码",
+  },
+  python: {
+    header: "PYTHON · OPENAI SDK",
+    toastLabel: "Python OpenAI SDK",
+    copyAria: "复制 Python OpenAI SDK 代码片段",
+    preAria: "Python OpenAI SDK 接入代码",
+  },
+  "claude-curl": {
+    header: "CLAUDE CURL · /V1/MESSAGES",
+    toastLabel: "Claude 原生 cURL",
+    copyAria: "复制 Claude 原生 cURL 代码片段",
+    preAria: "Claude 原生 cURL 接入代码",
+  },
+  "anthropic-python": {
+    header: "PYTHON · ANTHROPIC SDK",
+    toastLabel: "Python Anthropic SDK",
+    copyAria: "复制 Python Anthropic SDK 代码片段",
+    preAria: "Python Anthropic SDK 接入代码",
+  },
+};
+
+function isCodeSnippetLang(val: string): val is CodeSnippetLang {
+  return (
+    val === "curl" ||
+    val === "python" ||
+    val === "claude-curl" ||
+    val === "anthropic-python"
+  );
+}
+
 export interface CodePreviewPanelProps {
   draft: PlaygroundDraft;
   keyMask: string | null;
@@ -40,7 +81,7 @@ function CodePreviewBody({
   onCodeLangChange,
 }: CodePreviewPanelProps) {
   const [copiedCode, setCopiedCode] = useState(false);
-  const [copiedBaseUrl, setCopiedBaseUrl] = useState(false);
+  const [copiedEndpoint, setCopiedEndpoint] = useState<"openai" | "anthropic" | null>(null);
   const codeTimerRef = useRef<number | null>(null);
   const urlTimerRef = useRef<number | null>(null);
 
@@ -51,11 +92,18 @@ function CodePreviewBody({
     };
   }, []);
 
-  const baseUrl = getDataPlaneBaseUrl();
+  const openaiBaseUrl = getDataPlaneBaseUrl();
+  const anthropicBaseUrl = getAnthropicBaseUrl();
+  const langMeta = CODE_LANG_META[codeLang];
+
   const tokens =
     codeLang === "python"
-      ? buildPythonSdkTokens({ baseUrl, draft, keyMask })
-      : buildCurlTokens({ baseUrl, draft, keyMask });
+      ? buildPythonSdkTokens({ baseUrl: openaiBaseUrl, draft, keyMask })
+      : codeLang === "claude-curl"
+        ? buildClaudeCurlTokens({ baseUrl: anthropicBaseUrl, draft, keyMask })
+        : codeLang === "anthropic-python"
+          ? buildAnthropicSdkTokens({ baseUrl: anthropicBaseUrl, draft, keyMask })
+          : buildCurlTokens({ baseUrl: openaiBaseUrl, draft, keyMask });
 
   const handleCopyCode = async () => {
     const rawText = tokensToPlainText(tokens);
@@ -67,8 +115,7 @@ function CodePreviewBody({
         setCopiedCode(false);
         codeTimerRef.current = null;
       }, 1600);
-      const label = codeLang === "python" ? "Python OpenAI SDK" : "cURL";
-      toast.success(`已复制 ${label} 接入代码`, {
+      toast.success(`已复制 ${langMeta.toastLabel} 接入代码`, {
         description: "安全策略已将密钥保留为脱敏掩码，请在本地环境变量中替换为完整 sk-pilot-... 密钥。",
       });
     } else {
@@ -76,18 +123,24 @@ function CodePreviewBody({
     }
   };
 
-  const handleCopyEndpoint = async () => {
-    const ok = await copyText(baseUrl);
+  const handleCopyEndpoint = async (protocol: "openai" | "anthropic") => {
+    const targetUrl = protocol === "anthropic" ? anthropicBaseUrl : openaiBaseUrl;
+    const ok = await copyText(targetUrl);
     if (ok) {
-      setCopiedBaseUrl(true);
+      setCopiedEndpoint(protocol);
       if (urlTimerRef.current !== null) window.clearTimeout(urlTimerRef.current);
       urlTimerRef.current = window.setTimeout(() => {
-        setCopiedBaseUrl(false);
+        setCopiedEndpoint(null);
         urlTimerRef.current = null;
       }, 1600);
-      toast.success("已复制网关 OpenAI 兼容 Base URL", { description: baseUrl });
+      toast.success(
+        protocol === "anthropic"
+          ? "已复制 Claude / Anthropic Base URL（不含 /v1）"
+          : "已复制网关 OpenAI 兼容 Base URL",
+        { description: targetUrl },
+      );
     } else {
-      toast.error("复制网关地址失败", { description: baseUrl });
+      toast.error("复制网关地址失败", { description: targetUrl });
     }
   };
 
@@ -95,54 +148,78 @@ function CodePreviewBody({
     <Panel
       eyebrow="SDK & CURL SNIPPET"
       title="结构化接入代码预览"
-      description="随当前模型、提示词与流式参数实时同步生成数据面接入示例。"
+      description="原生支持 OpenAI（/v1/chat/completions、/v1/responses）与 Claude（/v1/messages）双协议格式，随当前参数实时同步。"
       action={
         <ToggleGroup
           type="single"
           size="sm"
           value={codeLang}
           onValueChange={(val) => {
-            if (val === "curl" || val === "python") {
+            if (isCodeSnippetLang(val)) {
               onCodeLangChange(val);
             }
           }}
-          aria-label="选择接入代码语言"
+          aria-label="选择接入代码协议与语言"
+          className="flex-wrap"
         >
-          <ToggleGroupItem value="curl">cURL</ToggleGroupItem>
-          <ToggleGroupItem value="python">Python SDK</ToggleGroupItem>
+          <ToggleGroupItem value="curl">OpenAI cURL</ToggleGroupItem>
+          <ToggleGroupItem value="python">OpenAI SDK</ToggleGroupItem>
+          <ToggleGroupItem value="claude-curl">Claude cURL</ToggleGroupItem>
+          <ToggleGroupItem value="anthropic-python">Claude SDK</ToggleGroupItem>
         </ToggleGroup>
       }
       bodyClassName="gap-3.5"
     >
-      {/* 数据面网关端点快拷条 */}
-      <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
-        <div className="min-w-0">
-          <span className="text-muted-foreground">数据面端点：</span>
-          <code className="ml-1 break-all font-mono text-foreground">{baseUrl}</code>
+      {/* 双协议数据面网关端点快拷条 */}
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <span className="text-muted-foreground">OpenAI / Codex：</span>
+            <code className="ml-1 break-all font-mono text-foreground">{openaiBaseUrl}</code>
+          </div>
+          <IconAction
+            label="复制 OpenAI /v1 Base URL"
+            size="icon-xs"
+            onClick={() => void handleCopyEndpoint("openai")}
+          >
+            {copiedEndpoint === "openai" ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+          </IconAction>
         </div>
-        <IconAction
-          label="复制 /v1 Base URL"
-          size="icon-xs"
-          onClick={() => void handleCopyEndpoint()}
-        >
-          {copiedBaseUrl ? (
-            <CheckIcon className="size-3.5 text-ok" />
-          ) : (
-            <CopyIcon className="size-3.5" />
-          )}
-        </IconAction>
+
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
+          <div className="min-w-0">
+            <span className="text-muted-foreground">Claude / Anthropic：</span>
+            <code className="ml-1 break-all font-mono text-foreground">{anthropicBaseUrl}</code>
+            <span className="ml-1.5 text-muted-foreground">（自动拼 /v1/messages）</span>
+          </div>
+          <IconAction
+            label="复制 Claude / Anthropic Base URL"
+            size="icon-xs"
+            onClick={() => void handleCopyEndpoint("anthropic")}
+          >
+            {copiedEndpoint === "anthropic" ? (
+              <CheckIcon className="size-3.5 text-ok" />
+            ) : (
+              <CopyIcon className="size-3.5" />
+            )}
+          </IconAction>
+        </div>
       </div>
 
       {/* 零内联 HTML 拼接结构化四色语法高亮代码面板 */}
       <div className="rounded-lg bg-code p-3.5 text-code-ink">
         <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-code-line pb-2">
           <span className="font-pixel text-pixel tracking-[1px] text-code-str">
-            {codeLang === "python" ? "PYTHON · OPENAI SDK" : "CURL · /V1/CHAT/COMPLETIONS"}
+            {langMeta.header}
           </span>
           <button
             type="button"
             onClick={() => void handleCopyCode()}
-            aria-label={codeLang === "python" ? "复制 Python SDK 代码片段" : "复制 cURL 代码片段"}
+            aria-label={langMeta.copyAria}
             className="inline-flex items-center gap-1 rounded-sm px-2 py-0.5 text-xs text-code-ink transition-colors hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-ring"
           >
             {copiedCode ? (
@@ -156,7 +233,7 @@ function CodePreviewBody({
 
         <pre
           tabIndex={0}
-          aria-label={codeLang === "python" ? "Python OpenAI SDK 接入代码" : "cURL 接入代码"}
+          aria-label={langMeta.preAria}
           className="max-h-[26rem] overflow-auto rounded-xs font-mono text-xs leading-5 focus-visible:outline-2 focus-visible:outline-ring"
         >
           <code>
