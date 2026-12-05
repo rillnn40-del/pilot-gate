@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::routing::get;
 use http_body_util::BodyExt;
@@ -348,12 +351,17 @@ async fn concurrent_invite_registration_allows_at_most_one_winner_and_rejects_in
         assert_eq!(bad_json["error"]["code"], "CODE_INVALID");
     }
 
-    // 12 concurrent racers competing for the single one-time `INV-PILOT-2026` invite code
+    // 12 concurrent racers from distinct client IPs competing for the single one-time
+    // `INV-PILOT-2026` invite code (isolates invite atomicity from single-IP REGISTER_IP_RPM=10)
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(12));
     let mut handles = Vec::new();
-    for idx in 0..12 {
+    for idx in 0_u8..12_u8 {
         let app_clone = app.clone();
         let barrier_clone = barrier.clone();
+        let peer = ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10 + idx)),
+            50_000 + u16::from(idx),
+        ));
         handles.push(tokio::spawn(async move {
             barrier_clone.wait().await;
             let resp = app_clone
@@ -361,6 +369,7 @@ async fn concurrent_invite_registration_allows_at_most_one_winner_and_rejects_in
                     Request::builder()
                         .method(Method::POST)
                         .uri("/console/api/auth/register")
+                        .extension(peer)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
                             json!({
